@@ -1222,6 +1222,10 @@ function inferStatus(result) {
 const flightCache = {};
 
 // ── usage counters (in memory, reset on every Render restart) — answers "where did the quota go?" ──
+/* AeroDataBox endpoint: RapidAPI by default. To move to the direct AeroDataBox API (or API.Market) change only environment variables, no code:
+   ADB_BASE_URL = the API's base URL (no trailing slash), ADB_AUTH_HEADER = the header name its key goes in (e.g. "x-api-key"), AERODATABOX_KEY = the key. */
+const ADB_BASE = (process.env.ADB_BASE_URL || "https://aerodatabox.p.rapidapi.com").replace(/\/+$/, "");
+const adbHeaders = () => process.env.ADB_AUTH_HEADER ? { [process.env.ADB_AUTH_HEADER]: process.env.AERODATABOX_KEY } : { "X-RapidAPI-Key": process.env.AERODATABOX_KEY, "X-RapidAPI-Host": "aerodatabox.p.rapidapi.com" };
 const usage = { since: new Date().toISOString(), flightInfoReq: 0, cacheHit: 0, staleServed: 0, persistedServed: 0, persistedWrites: 0, lowQuotaSkips: 0, invalidSkips: 0, notFoundRecent: [], unitsRemaining: null, rateHeaders: null, adbCalls: 0, adbApproxUnits: 0, adb429: 0,
   fallbackRuns: 0, fallbackHit: 0, notFound: 0, byCaller: {} };
 // ── shared AeroDataBox helpers ────────────────────────────────────────────────────────────────────────────────
@@ -1278,12 +1282,12 @@ async function adbGet(url, cfg = {}) {
   usage.adbCalls++;
   await adbPace();
   try {
-    const r = await axios.get(url, { ...axCfg, headers: { "X-RapidAPI-Key": process.env.AERODATABOX_KEY, "X-RapidAPI-Host": "aerodatabox.p.rapidapi.com" } });
+    const r = await axios.get(url, { ...axCfg, headers: adbHeaders() });
     try {   // RapidAPI reports the remaining quota in response headers — remember it
-      const h = {}; for (const [k, v] of Object.entries(r.headers || {})) if (/^x-ratelimit/i.test(k)) h[k.toLowerCase()] = v;
+      const h = {}; for (const [k, v] of Object.entries(r.headers || {})) if (/^x-ratelimit|^ratelimit|credit|quota/i.test(k)) h[k.toLowerCase()] = v;
       if (Object.keys(h).length) {
         usage.rateHeaders = h;
-        const k = Object.keys(h).find((x) => /unit/.test(x) && /remaining/.test(x));
+        const k = Object.keys(h).find((x) => /(unit|credit|quota)/.test(x) && /remaining/.test(x));
         if (k && Number.isFinite(+h[k])) usage.unitsRemaining = +h[k];
       }
     } catch {}
@@ -1306,7 +1310,7 @@ async function adbGet(url, cfg = {}) {
 function adbDistanceTime(dep, arr, qs = "flightTimeModel=Standard") {
   return memo(`dt:${dep}-${arr}:${qs}`, 30 * 86400000, async () => {
     await new Promise((r) => setTimeout(r, 1100));
-    return (await adbGet(`https://aerodatabox.p.rapidapi.com/airports/iata/${dep}/distance-time/${arr}?${qs}`, { timeout: 8000, essential: true })).data;
+    return (await adbGet(`${ADB_BASE}/airports/iata/${dep}/distance-time/${arr}?${qs}`, { timeout: 8000, essential: true })).data;
   });
 }
 
@@ -1476,7 +1480,7 @@ app.get("/flight-info", async (req, res) => {
       if (isAlert) usage.alertUnitsToday = (usage.alertUnitsToday || 0) + 2;          // quota exhausted: don't burn more calls, go to the fallbacks
       try {
         usage.adbApproxUnits += 2;      // flight status is a Tier-2 endpoint (2 API units)
-        const r = await adbGet(`https://aerodatabox.p.rapidapi.com/flights/number/${fn}/${d}`, { essential: true });
+        const r = await adbGet(`${ADB_BASE}/flights/number/${fn}/${d}`, { essential: true });
         if (Array.isArray(r.data) && r.data.length > 0) {
           // AeroDataBox returns every leg touching this local date, so an overnight
           // flight lists last night's already-landed leg first. Prefer the leg whose
@@ -1804,7 +1808,7 @@ app.get("/airport-info", async (req, res) => {
     if (!iata) return res.status(400).json({ error: "IATA required" });
     // airport details almost never change → 7 days
     res.json(await memo(`apinfo:${iata.toUpperCase()}`, 7 * 86400000, async () =>
-      (await adbGet(`https://aerodatabox.p.rapidapi.com/airports/iata/${iata.toUpperCase()}`)).data));
+      (await adbGet(`${ADB_BASE}/airports/iata/${iata.toUpperCase()}`)).data));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1827,8 +1831,8 @@ app.get("/similar-flights", async (req, res) => {
     const start = `${useDate}T00:00`;
     const end = `${useDate}T12:00`;
     const response = await axios.get(
-      `https://aerodatabox.p.rapidapi.com/flights/airports/iata/${from.toUpperCase()}/${start}/${end}?withLeg=true&direction=Departure&withCancelled=false&withCodeshared=false&withCargo=false`,
-      { headers: { "X-RapidAPI-Key": process.env.AERODATABOX_KEY, "X-RapidAPI-Host": "aerodatabox.p.rapidapi.com" } }
+      `${ADB_BASE}/flights/airports/iata/${from.toUpperCase()}/${start}/${end}?withLeg=true&direction=Departure&withCancelled=false&withCodeshared=false&withCargo=false`,
+      { headers: adbHeaders() }
     );
     const all = response.data?.departures || [];
     const matching = all
@@ -1857,7 +1861,7 @@ app.get("/flight-autocomplete", async (req, res) => {
     const { q } = req.query;
     if (!q || q.replace(/\s/g, "").length < 4) return res.json({ items: [] });   // 4 chars (was 3): each new keystroke string costs an AeroDataBox call
     const items = await memo(`ac:${q.toUpperCase()}`, 6 * 3600000, async () =>
-      (await adbGet(`https://aerodatabox.p.rapidapi.com/flights/search/term?q=${encodeURIComponent(q.toUpperCase())}`)).data?.items || []);
+      (await adbGet(`${ADB_BASE}/flights/search/term?q=${encodeURIComponent(q.toUpperCase())}`)).data?.items || []);
     res.json({ items });
   } catch (e) {
     res.json({ items: [] });
@@ -1870,7 +1874,7 @@ app.get("/aircraft-details", async (req, res) => {
     const { reg } = req.query;
     if (!reg) return res.json({ found: false });
     const r = { data: await memo(`acd:${reg.toUpperCase()}`, 7 * 86400000, async () =>
-      (await adbGet(`https://aerodatabox.p.rapidapi.com/aircrafts/reg/${reg.toUpperCase()}`)).data) };
+      (await adbGet(`${ADB_BASE}/aircrafts/reg/${reg.toUpperCase()}`)).data) };
     if (r.data) return res.json({
       found: true,
       reg: r.data.reg,
@@ -1896,7 +1900,7 @@ app.get("/flight-dates", async (req, res) => {
     const to = new Date(today.getFullYear(), today.getMonth() + 2, 0).toISOString().slice(0, 10);
     const fnc = flightNumber.toUpperCase().replace(/\s/g, "");
     const data = await memo(`fd:${fnc}:${from}`, 6 * 3600000, async () =>
-      (await adbGet(`https://aerodatabox.p.rapidapi.com/flights/number/${fnc}/dates/${from}/${to}`)).data);
+      (await adbGet(`${ADB_BASE}/flights/number/${fnc}/dates/${from}/${to}`)).data);
     res.json({ dates: Array.isArray(data) ? data : [] });
   } catch (e) {
     res.json({ dates: [] });
@@ -1914,7 +1918,7 @@ app.get("/find-aircraft-reg", async (req, res) => {
       for (let i = 1; i <= 7; i++) {
         const date = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
         try {
-          const r = await adbGet(`https://aerodatabox.p.rapidapi.com/flights/number/${fn}/${date}`);
+          const r = await adbGet(`${ADB_BASE}/flights/number/${fn}/${date}`);
           if (Array.isArray(r.data) && r.data.length > 0 && r.data[0].aircraft?.reg) return { reg: r.data[0].aircraft.reg, date };
         } catch (e) { if (e.paused || e.response?.status === 429) break; }
       }
@@ -1948,7 +1952,7 @@ app.get("/airport-delays", async (req, res) => {
       return res.json({ ...delaysCache[key].data, cached: true });
     }
     if (isRateLimited("aerodatabox") && delaysCache[key]) return res.json({ ...delaysCache[key].data, cached: true, stale: true });
-    const r = await adbGet(`https://aerodatabox.p.rapidapi.com/airports/iata/${key}/delays`);
+    const r = await adbGet(`${ADB_BASE}/airports/iata/${key}/delays`);
     delaysCache[key] = { data: r.data, ts: Date.now() };
     res.json(r.data);
   } catch (e) {
@@ -2027,7 +2031,7 @@ app.get("/route-flights", async (req, res) => {
     if (!from || !to) return res.status(400).json({ error: "from and to required" });
     const useDate = date || new Date().toISOString().slice(0, 10);
     const flights = await memo(`rf:${String(from).toUpperCase()}:${useDate}`, 3600000, async () =>
-      (await adbGet(`https://aerodatabox.p.rapidapi.com/flights/airports/iata/${from}/${useDate}T00:00/${useDate}T23:59`,
+      (await adbGet(`${ADB_BASE}/flights/airports/iata/${from}/${useDate}T00:00/${useDate}T23:59`,
         { params: { withLeg: true, direction: "Departure", withCancelled: false, withCodeshared: false, withCargo: false } })).data?.departures || []);
     const matching = flights
       .filter(f => f.arrival?.airport?.iata === to.toUpperCase())
