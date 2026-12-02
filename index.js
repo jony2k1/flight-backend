@@ -2278,7 +2278,6 @@ app.post("/generate-pkpass", async (req, res) => {
     // QR payload: a real BCBP string only when the flight carries one (bcbpData, e.g. scanned from the airline's own pass).
     // Without it we do NOT fake an IATA "M1..." boarding-pass string (it looks real but no gate scanner accepts it): the QR holds a plain keepsake line.
     const realBcbp = typeof flight.bcbpData === "string" && flight.bcbpData.trim().length >= 20 ? flight.bcbpData : null;
-    const qrPayload = realBcbp || `FLOWNTO|${String(flight.flightNumber || "").replace(/\s/g, "")}|${flight.from}-${flight.to}|${passIsoDate(flight.date) || ""}`;
 
     // Coerce all field values to non-empty strings — Apple Wallet rejects passes
     // with null/undefined values and shows "type is missing" or fails silently.
@@ -2360,14 +2359,14 @@ app.post("/generate-pkpass", async (req, res) => {
         ...(relevantDate ? { originalDepartureDate: relevantDate } : {}),
         ...(has(flight.airline) ? { transitProvider: String(flight.airline).trim() } : {}),
       },
-      barcodes: [{
+      // A barcode is optional in a pass. Only attach one when we hold the airline's real
+      // boarding-pass data (BCBP); a made-up code would not scan and would only mislead.
+      ...(realBcbp ? { barcodes: [{
         format: "PKBarcodeFormatQR",
-        message: s(qrPayload, `${s(flight.from)}-${s(flight.to)}-${s(flight.date)}`),
+        message: realBcbp,
         messageEncoding: "iso-8859-1",
-        // altText shown below barcode — must never be empty. Falls through:
-        // PNR → booking ref → flight number → generic "Boarding Pass"
         altText: s(flight.pnr, s(flight.bookingRef, s(flight.flightNumber, "Boarding Pass"))),
-      }]
+      }] } : {}),
     };
 
     console.log("[pkpass] Generated pass.json preview:",
