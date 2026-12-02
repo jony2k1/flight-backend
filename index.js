@@ -305,6 +305,28 @@ app.get("/city-photo", async (req, res) => {
   }
 });
 
+// ── AIRLINE LOGO PROXY ────────────────────────────────────────
+// images.kiwi.com sends no CORS header, so the app cannot read a logo into a share image. Same bytes, with CORS and a long cache.
+const _logoCache = new Map();
+app.get("/airline-logo/:code", async (req, res) => {
+  const code = String(req.params.code || "").toUpperCase();
+  if (!/^[A-Z0-9]{2}$/.test(code)) return res.status(400).end();
+  try {
+    let buf = _logoCache.get(code);
+    if (!buf) {
+      const r = await axios.get(`https://images.kiwi.com/airlines/128x128/${code}.png`, { responseType: "arraybuffer", timeout: 8000 });
+      buf = Buffer.from(r.data);
+      if (_logoCache.size > 400) _logoCache.clear();
+      _logoCache.set(code, buf);
+    }
+    res.set("Content-Type", "image/png");
+    res.set("Cache-Control", "public, max-age=2592000");
+    res.send(buf);
+  } catch {
+    res.status(404).end();
+  }
+});
+
 // ── COUNTRY PHOTOS ────────────────────────────────────────────
 app.get('/country-photos', async (req, res) => {
   const { country } = req.query;
