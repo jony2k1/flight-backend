@@ -2300,7 +2300,12 @@ app.post("/generate-pkpass", async (req, res) => {
     const airlineIata = String(flight.flightNumber || "").replace(/[^A-Za-z]/g, "").slice(0, 2).toUpperCase();
     const flightNum   = parseInt(String(flight.flightNumber || "").replace(/\D/g, ""), 10);
     const isoDay = passIsoDate(flight.date);
-    const relevantDate = isoDay ? `${isoDay}T${passHHMM(flight.departure) || "12:00"}:00Z` : null;
+    // Only trust a real absolute departure moment (the app computes it in the airport's own time zone).
+    // The old code read the airport's local clock as if it were UTC, which put the lock-screen reminder hours off.
+    const depEpochMs = Number(flight.depEpoch);
+    const relevantDate = Number.isFinite(depEpochMs) && depEpochMs > 946684800000 && depEpochMs < 4102444800000
+      ? new Date(depEpochMs).toISOString().replace(/\.\d{3}Z$/, "Z") : null;
+    const depGmtTag = /^GMT([+-]\d{1,2}(:\d{2})?)?$/.test(String(flight.depGmt || "")) ? String(flight.depGmt) : "";
 
     // Build pass.json — every value forced to a clean string
     const passData = {
@@ -2338,7 +2343,7 @@ app.post("/generate-pkpass", async (req, res) => {
         auxiliaryFields: [
           fld("gate",     "GATE",     flight.gate),
           fld("seat",     "SEAT",     flight.seat),
-          fld("boarding", "BOARDING", has(flight.boarding) ? flight.boarding : flight.departure),
+          fld("boarding", "BOARDING", (() => { const b = has(flight.boarding) ? flight.boarding : flight.departure; return has(b) && depGmtTag && /^\d{1,2}:\d{2}$/.test(String(b).trim()) ? `${String(b).trim()} ${depGmtTag}` : b; })()),
         ].filter(Boolean),
         backFields: [
           fld("bookingref", "Booking Reference", has(flight.pnr) ? flight.pnr : flight.bookingRef),
