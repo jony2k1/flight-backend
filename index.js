@@ -2491,7 +2491,7 @@ app.post("/generate-pkpass", async (req, res) => {
             "background.png":    await sharp(big).resize(180, 220).png().toBuffer(),
           };
         } else {
-          const big = await shaded(1125, 432, [[0, 0.10], [0.45, 0.30], [1, 0.88]]);
+          const big = await shaded(1125, 432, [[0, 0.55], [0.18, 0.12], [0.55, 0.28], [0.85, 0.72], [1, 0.97]]);
           photoFiles = {
             "strip@3x.png": big,
             "strip@2x.png": await sharp(big).resize(750, 288).png().toBuffer(),
@@ -2528,10 +2528,7 @@ app.post("/generate-pkpass", async (req, res) => {
       if (passStyle === "immersive") {
         passData.eventTicket = {
           headerFields: header,
-          primaryFields: [
-            { key: "from", label: s(flight.fromCity, "FROM").toUpperCase(), value: s(flight.from, "—") },
-            { key: "to",   label: s(flight.toCity, "TO").toUpperCase(),     value: s(flight.to, "—") },
-          ],
+          primaryFields: [{ key: "route", label: (has(flight.fromCity) && has(flight.toCity)) ? `${String(flight.fromCity).toUpperCase()}  →  ${String(flight.toCity).toUpperCase()}` : "ROUTE", value: `${s(flight.from, "—")} → ${s(flight.to, "—")}` }],
           secondaryFields: [fld("depart", "DEPARTS", dep), fld("duration", "DURATION", dur), fld("date", "DATE", dateStr)].filter(Boolean),
           auxiliaryFields: [fld("airline", "AIRLINE", airlineFlight || null), fld("passenger", "PASSENGER", pax)].filter(Boolean),
           backFields: back,
@@ -2540,13 +2537,14 @@ app.post("/generate-pkpass", async (req, res) => {
         // storeCard puts secondary + auxiliary in ONE row (max 4), so keep it to four essentials
         passData.storeCard = {
           headerFields: header,
-          primaryFields: [{ key: "route", label: "", value: `${s(flight.from, "—")}  →  ${s(flight.to, "—")}` }],
+          primaryFields: [{ key: "route", label: "", value: `${s(flight.from, "—")} → ${s(flight.to, "—")}` }],
           secondaryFields: [fld("passenger", "PASSENGER", pax), fld("airline", "AIRLINE", airlineFlight || null)].filter(Boolean),
           auxiliaryFields: [fld("date", "DATE", dateStr), fld("depart", "DEPARTS", dep)].filter(Boolean),
-          backFields: [fld("duration", "Duration", dur), ...back].filter(Boolean),
+          backFields: [fld("cities", "Route", (has(flight.fromCity) && has(flight.toCity)) ? `${flight.fromCity} → ${flight.toCity}` : null), fld("duration", "Duration", dur), ...back].filter(Boolean),
         };
       }
       if (realBcbp) passData.barcodes = [{ format: "PKBarcodeFormatQR", message: realBcbp, messageEncoding: "iso-8859-1", altText: s(flight.pnr, s(flight.bookingRef, "Boarding Pass")) }];
+      else if (passStyle === "ticket") passData.barcodes = [{ format: "PKBarcodeFormatQR", message: "https://flownto.app", messageEncoding: "iso-8859-1", altText: "flownto.app · journal logs" }];
       else delete passData.barcodes;
     }
 
