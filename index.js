@@ -2270,7 +2270,7 @@ app.get("/pkpass-demo", async (req, res) => {
   try {
     const sample = { flightNumber: "SV1484", airline: "Saudia", from: "JED", to: "AQI", fromCity: "Jeddah", toCity: "Hafr Al-Batin", toCountry: "Saudi Arabia",
       date: "2026-12-10", departure: "09:20", arrival: "11:05", duration: "1h 45m", seat: "14A", gate: "A4", class: "Economy",
-      depEpoch: Date.parse("2026-12-10T06:20:00Z"), depGmt: "GMT+3", passStyle: req.query.style === "boarding" ? "" : "ticket" };
+      depEpoch: Date.parse("2026-12-10T06:20:00Z"), depGmt: "GMT+3", tier: "Cloud Rider", passStyle: req.query.style === "boarding" ? "" : "ticket" };
     const r = await axios.post(`http://127.0.0.1:${PORT}/generate-pkpass`, { flight: sample, passenger: "AMAN" }, { responseType: "arraybuffer", timeout: 40000 });
     res.setHeader("Content-Type", "application/vnd.apple.pkpass");
     res.send(Buffer.from(r.data));
@@ -2452,9 +2452,10 @@ app.post("/generate-pkpass", async (req, res) => {
     }
 
     // ── Premium "ticket" style ───────────────────────────────────────────────────────────────
-    // Wallet's boardingPass layout cannot show a photo. The eventTicket layout can (a strip behind the big
-    // route codes), so with flight.passStyle === "ticket" we rebuild the pass as an event-style ticket with the
-    // destination country's photo. Any failure (no Pexels key, photo fetch, sharp) keeps the normal boarding pass.
+    // Wallet's boardingPass layout cannot show a photo. The storeCard layout can: header (Flownto + traveller tier),
+    // a tall photo strip with the route over it, the flight details below, and a barcode strip at the bottom
+    // (the same structure as airline loyalty cards). Used when flight.passStyle === "ticket"; any failure
+    // (no Pexels key, photo fetch, sharp) keeps the normal boarding pass.
     let stripFiles = null;
     if (String(flight.passStyle || "") === "ticket") {
       try {
@@ -2465,38 +2466,57 @@ app.post("/generate-pkpass", async (req, res) => {
         const ph = (pr.data?.photos || [])[0];
         if (!ph) throw new Error("no photo");
         const base = String(ph.src?.original || ph.src?.large2x || "").split("?")[0];
-        const img = await axios.get(`${base}?auto=compress&cs=tinysrgb&fit=crop&w=1125&h=294`, { responseType: "arraybuffer", timeout: 9000 });
-        const shade = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1125" height="294"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a1424" stop-opacity="0.45"/><stop offset="0.55" stop-color="#0a1424" stop-opacity="0.62"/><stop offset="1" stop-color="#0a1424" stop-opacity="0.92"/></linearGradient></defs><rect width="1125" height="294" fill="url(#g)"/></svg>`);
-        const big = await sharp(Buffer.from(img.data)).resize(1125, 294, { fit: "cover" }).composite([{ input: shade }]).png().toBuffer();
+        const W = 1125, H = 432;
+        const img = await axios.get(`${base}?auto=compress&cs=tinysrgb&fit=crop&w=${W}&h=${H}`, { responseType: "arraybuffer", timeout: 9000 });
+        // light at the top so the photo shows, deep navy at the bottom so the white route text is readable
+        const shade = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a1424" stop-opacity="0.10"/><stop offset="0.45" stop-color="#0a1424" stop-opacity="0.30"/><stop offset="1" stop-color="#0a1424" stop-opacity="0.88"/></linearGradient></defs><rect width="${W}" height="${H}" fill="url(#g)"/></svg>`);
+        const big = await sharp(Buffer.from(img.data)).resize(W, H, { fit: "cover" }).composite([{ input: shade }]).png().toBuffer();
         stripFiles = {
           "strip@3x.png": big,
-          "strip@2x.png": await sharp(big).resize(750, 196).png().toBuffer(),
-          "strip.png":    await sharp(big).resize(375, 98).png().toBuffer(),
+          "strip@2x.png": await sharp(big).resize(750, 288).png().toBuffer(),
+          "strip.png":    await sharp(big).resize(375, 144).png().toBuffer(),
         };
       } catch (e) {
         console.warn("[pkpass] ticket style unavailable, using boarding pass:", e?.message);
       }
     }
     if (stripFiles) {
-      const bp = passData.boardingPass;
+      // header logo = the Flownto mark (the airline goes in the details below the photo)
+      const baseIcons = await loadPassIcons();
+      for (const k of ["logo.png", "logo@2x.png", "logo@3x.png"]) if (baseIcons[k]) icons[k] = baseIcons[k];
       delete passData.boardingPass;
-      const dur = has(flight.duration) ? flight.duration : null;
       passData.description = "Flight ticket";
-      passData.eventTicket = {
-        headerFields: bp.headerFields,
-        primaryFields: bp.primaryFields,
+      passData.logoText = "FLOWNTO";
+      const tier = has(flight.tier) ? String(flight.tier).slice(0, 18) : null;
+      const dur = has(flight.duration) ? flight.duration : null;
+      const dep = (() => { const b = has(flight.departure) ? flight.departure : null; return b && depGmtTag && /^\d{1,2}:\d{2}$/.test(String(b).trim()) ? `${String(b).trim()} ${depGmtTag}` : b; })();
+      const route = `${s(flight.from, "—")} → ${s(flight.to, "—")}`;
+      const routeLabel = (has(flight.fromCity) && has(flight.toCity)) ? `${String(flight.fromCity).toUpperCase()}  →  ${String(flight.toCity).toUpperCase()}` : "";
+      passData.storeCard = {
+        headerFields: [fld("tier", "TRAVELLER TIER", tier)].filter(Boolean),
+        primaryFields: [{ key: "route", label: routeLabel, value: route }],
         secondaryFields: [
-          fld("date", "DATE", dateStr),
-          fld("depart", "DEPARTS", (() => { const b = has(flight.departure) ? flight.departure : null; return b && depGmtTag && /^\d{1,2}:\d{2}$/.test(String(b).trim()) ? `${String(b).trim()} ${depGmtTag}` : b; })()),
-          fld("duration", "DURATION", dur),
+          fld("passenger", "PASSENGER", passenger ? String(passenger).toUpperCase() : null),
+          fld("airline", "AIRLINE", flight.airline),
+          fld("flight", "FLIGHT", flightNo || null),
         ].filter(Boolean),
         auxiliaryFields: [
-          fld("passenger", "PASSENGER", passenger ? String(passenger).toUpperCase() : null),
-          fld("seat", "SEAT", flight.seat),
-          fld("gate", "GATE", flight.gate),
+          fld("date", "DATE", dateStr),
+          fld("depart", "DEPARTS", dep),
+          fld("duration", "DURATION", dur),
         ].filter(Boolean),
-        backFields: bp.backFields,
+        backFields: [
+          fld("seat", "Seat", flight.seat),
+          fld("gate", "Gate", flight.gate),
+          fld("terminal", "Terminal", flight.terminal),
+          fld("bookingref", "Booking Reference", has(flight.pnr) ? flight.pnr : flight.bookingRef),
+          fld("arrival", "Arrival Time", flight.arrival),
+          ...(realBcbp ? [] : [{ key: "keepsake", label: "Note", value: "A keepsake of your trip from Flownto. It is not valid for boarding: use your airline's own boarding pass at the airport." }]),
+          { key: "note", label: "Generated by", value: "Flownto · flownto.app" },
+        ].filter(Boolean),
       };
+      // a Flownto code at the bottom (opens flownto.app when scanned): clearly ours, never a fake boarding barcode
+      if (!realBcbp) passData.barcodes = [{ format: "PKBarcodeFormatPDF417", message: "https://flownto.app", messageEncoding: "iso-8859-1", altText: "FLOWNTO · JOURNAL LOGS" }];
     }
 
     const passBuffers = {
