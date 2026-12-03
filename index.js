@@ -2264,6 +2264,19 @@ function passHHMM(t) {
   let h = +m[1]; const mi = m[2] ? +m[2] : 0; if (m[3] === "PM" && h < 12) h += 12; if (m[3] === "AM" && h === 12) h = 0;
   return h >= 0 && h <= 23 && mi >= 0 && mi <= 59 ? `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}` : null;
 }
+// Sample pass for design checks: open https://<backend>/pkpass-demo?style=ticket (or style=boarding) in Safari on an iPhone.
+// Fixed sample flight, no user data. Remove once the Wallet design is final.
+app.get("/pkpass-demo", async (req, res) => {
+  try {
+    const sample = { flightNumber: "SV1484", airline: "Saudia", from: "JED", to: "AQI", fromCity: "Jeddah", toCity: "Hafr Al-Batin", toCountry: "Saudi Arabia",
+      date: "2026-12-10", departure: "09:20", arrival: "11:05", duration: "1h 45m", seat: "14A", gate: "A4", class: "Economy",
+      depEpoch: Date.parse("2026-12-10T06:20:00Z"), depGmt: "GMT+3", passStyle: req.query.style === "boarding" ? "" : "ticket" };
+    const r = await axios.post(`http://127.0.0.1:${PORT}/generate-pkpass`, { flight: sample, passenger: "AMAN" }, { responseType: "arraybuffer", timeout: 40000 });
+    res.setHeader("Content-Type", "application/vnd.apple.pkpass");
+    res.send(Buffer.from(r.data));
+  } catch (e) { res.status(500).send("demo failed: " + (e?.message || "")); }
+});
+
 app.post("/generate-pkpass", async (req, res) => {
   try {
     const { flight = {}, passenger } = req.body || {};
@@ -2438,9 +2451,58 @@ app.post("/generate-pkpass", async (req, res) => {
       }
     }
 
+    // ── Premium "ticket" style ───────────────────────────────────────────────────────────────
+    // Wallet's boardingPass layout cannot show a photo. The eventTicket layout can (a strip behind the big
+    // route codes), so with flight.passStyle === "ticket" we rebuild the pass as an event-style ticket with the
+    // destination country's photo. Any failure (no Pexels key, photo fetch, sharp) keeps the normal boarding pass.
+    let stripFiles = null;
+    if (String(flight.passStyle || "") === "ticket") {
+      try {
+        const place = String(flight.toCountry || flight.toCity || "").trim();
+        if (!place || !process.env.PEXELS_KEY) throw new Error("no place / key");
+        const pr = await axios.get(`https://api.pexels.com/v1/search?query=${encodeURIComponent(place + " landmark travel")}&per_page=5&orientation=landscape`,
+          { headers: { Authorization: process.env.PEXELS_KEY }, timeout: 6000 });
+        const ph = (pr.data?.photos || [])[0];
+        if (!ph) throw new Error("no photo");
+        const base = String(ph.src?.original || ph.src?.large2x || "").split("?")[0];
+        const img = await axios.get(`${base}?auto=compress&cs=tinysrgb&fit=crop&w=1125&h=294`, { responseType: "arraybuffer", timeout: 9000 });
+        const shade = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1125" height="294"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a1424" stop-opacity="0.45"/><stop offset="0.55" stop-color="#0a1424" stop-opacity="0.62"/><stop offset="1" stop-color="#0a1424" stop-opacity="0.92"/></linearGradient></defs><rect width="1125" height="294" fill="url(#g)"/></svg>`);
+        const big = await sharp(Buffer.from(img.data)).resize(1125, 294, { fit: "cover" }).composite([{ input: shade }]).png().toBuffer();
+        stripFiles = {
+          "strip@3x.png": big,
+          "strip@2x.png": await sharp(big).resize(750, 196).png().toBuffer(),
+          "strip.png":    await sharp(big).resize(375, 98).png().toBuffer(),
+        };
+      } catch (e) {
+        console.warn("[pkpass] ticket style unavailable, using boarding pass:", e?.message);
+      }
+    }
+    if (stripFiles) {
+      const bp = passData.boardingPass;
+      delete passData.boardingPass;
+      const dur = has(flight.duration) ? flight.duration : null;
+      passData.description = "Flight ticket";
+      passData.eventTicket = {
+        headerFields: bp.headerFields,
+        primaryFields: bp.primaryFields,
+        secondaryFields: [
+          fld("date", "DATE", dateStr),
+          fld("depart", "DEPARTS", (() => { const b = has(flight.departure) ? flight.departure : null; return b && depGmtTag && /^\d{1,2}:\d{2}$/.test(String(b).trim()) ? `${String(b).trim()} ${depGmtTag}` : b; })()),
+          fld("duration", "DURATION", dur),
+        ].filter(Boolean),
+        auxiliaryFields: [
+          fld("passenger", "PASSENGER", passenger ? String(passenger).toUpperCase() : null),
+          fld("seat", "SEAT", flight.seat),
+          fld("gate", "GATE", flight.gate),
+        ].filter(Boolean),
+        backFields: bp.backFields,
+      };
+    }
+
     const passBuffers = {
       "pass.json": Buffer.from(JSON.stringify(passData)),
       ...icons,
+      ...(stripFiles || {}),
     };
 
     let pass, buffer;
