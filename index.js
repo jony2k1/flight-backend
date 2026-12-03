@@ -2193,6 +2193,16 @@ async function loadPassIcons() {
   const tp = { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } };
 
   try {
+    // the real Flownto mark (rounded tile) from assets/, else the drawn gold mark above
+    let real = null;
+    try { real = require("fs").readFileSync(require("path").join(__dirname, "assets", "flownto-logo.png")); } catch {}
+    const fromReal = (n) => sharp(real).resize(n, n, { fit: "cover" }).png().toBuffer();
+    if (real) {
+      _passIconCache = {
+        "icon.png": await fromReal(29), "icon@2x.png": await fromReal(58), "icon@3x.png": await fromReal(87),
+        "logo.png": await fromReal(50), "logo@2x.png": await fromReal(100), "logo@3x.png": await fromReal(150),
+      };
+    } else
     _passIconCache = {
       // icon.* — square app mark (shown in notifications / Wallet list)
       "icon.png":    await png(await sharp(markSvg(29, 29)).resize(29, 29, tp).toBuffer()),
@@ -2270,7 +2280,7 @@ app.get("/pkpass-demo", async (req, res) => {
   try {
     const sample = { flightNumber: "SV1484", airline: "Saudia", from: "JED", to: "AQI", fromCity: "Jeddah", toCity: "Hafr Al-Batin", toCountry: "Saudi Arabia",
       date: "2026-12-10", departure: "09:20", arrival: "11:05", duration: "1h 45m", seat: "14A", gate: "A4", class: "Economy",
-      depEpoch: Date.parse("2026-12-10T06:20:00Z"), depGmt: "GMT+3", tier: "Cloud Rider", passStyle: req.query.style === "boarding" ? "" : "ticket" };
+      depEpoch: Date.parse("2026-12-10T06:20:00Z"), depGmt: "GMT+3", tier: "Cloud Rider", passStyle: req.query.style === "boarding" ? "" : (req.query.style === "ticket" ? "ticket" : "immersive") };
     const r = await axios.post(`http://127.0.0.1:${PORT}/generate-pkpass`, { flight: sample, passenger: "AMAN" }, { responseType: "arraybuffer", timeout: 40000 });
     res.setHeader("Content-Type", "application/vnd.apple.pkpass");
     res.send(Buffer.from(r.data));
@@ -2451,13 +2461,14 @@ app.post("/generate-pkpass", async (req, res) => {
       }
     }
 
-    // ── Premium "ticket" style ───────────────────────────────────────────────────────────────
-    // Wallet's boardingPass layout cannot show a photo. The storeCard layout can: header (Flownto + traveller tier),
-    // a tall photo strip with the route over it, the flight details below, and a barcode strip at the bottom
-    // (the same structure as airline loyalty cards). Used when flight.passStyle === "ticket"; any failure
-    // (no Pexels key, photo fetch, sharp) keeps the normal boarding pass.
-    let stripFiles = null;
-    if (String(flight.passStyle || "") === "ticket") {
+    // ── Premium styles ───────────────────────────────────────────────────────────────────────
+    // Wallet's boardingPass layout cannot show a photo. Two photo layouts are offered, chosen by flight.passStyle:
+    //   "immersive": eventTicket with the destination country's photo as the full-card background (Wallet blurs it).
+    //   "ticket":    storeCard with a tall photo strip under the header.
+    // Any failure (no Pexels key, photo fetch, sharp) keeps the normal boarding pass.
+    const passStyle = String(flight.passStyle || "");
+    let photoFiles = null;
+    if (passStyle === "immersive" || passStyle === "ticket") {
       try {
         const place = String(flight.toCountry || flight.toCity || "").trim();
         if (!place || !process.env.PEXELS_KEY) throw new Error("no place / key");
@@ -2466,63 +2477,83 @@ app.post("/generate-pkpass", async (req, res) => {
         const ph = (pr.data?.photos || [])[0];
         if (!ph) throw new Error("no photo");
         const base = String(ph.src?.original || ph.src?.large2x || "").split("?")[0];
-        const W = 1125, H = 432;
-        const img = await axios.get(`${base}?auto=compress&cs=tinysrgb&fit=crop&w=${W}&h=${H}`, { responseType: "arraybuffer", timeout: 9000 });
-        // light at the top so the photo shows, deep navy at the bottom so the white route text is readable
-        const shade = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0a1424" stop-opacity="0.10"/><stop offset="0.45" stop-color="#0a1424" stop-opacity="0.30"/><stop offset="1" stop-color="#0a1424" stop-opacity="0.88"/></linearGradient></defs><rect width="${W}" height="${H}" fill="url(#g)"/></svg>`);
-        const big = await sharp(Buffer.from(img.data)).resize(W, H, { fit: "cover" }).composite([{ input: shade }]).png().toBuffer();
-        stripFiles = {
-          "strip@3x.png": big,
-          "strip@2x.png": await sharp(big).resize(750, 288).png().toBuffer(),
-          "strip.png":    await sharp(big).resize(375, 144).png().toBuffer(),
+        const shaded = async (W, H, stops) => {
+          const img = await axios.get(`${base}?auto=compress&cs=tinysrgb&fit=crop&w=${W}&h=${H}`, { responseType: "arraybuffer", timeout: 9000 });
+          const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">${stops.map(([o, a]) => `<stop offset="${o}" stop-color="#0a1424" stop-opacity="${a}"/>`).join("")}</linearGradient></defs><rect width="${W}" height="${H}" fill="url(#g)"/></svg>`);
+          return sharp(Buffer.from(img.data)).resize(W, H, { fit: "cover" }).composite([{ input: svg }]).png().toBuffer();
         };
+        if (passStyle === "immersive") {
+          // portrait crop; Wallet scales it to the whole card and blurs it, so keep it dark enough for white text
+          const big = await shaded(540, 660, [[0, 0.30], [0.5, 0.45], [1, 0.72]]);
+          photoFiles = {
+            "background@3x.png": big,
+            "background@2x.png": await sharp(big).resize(360, 440).png().toBuffer(),
+            "background.png":    await sharp(big).resize(180, 220).png().toBuffer(),
+          };
+        } else {
+          const big = await shaded(1125, 432, [[0, 0.10], [0.45, 0.30], [1, 0.88]]);
+          photoFiles = {
+            "strip@3x.png": big,
+            "strip@2x.png": await sharp(big).resize(750, 288).png().toBuffer(),
+            "strip.png":    await sharp(big).resize(375, 144).png().toBuffer(),
+          };
+        }
       } catch (e) {
-        console.warn("[pkpass] ticket style unavailable, using boarding pass:", e?.message);
+        console.warn("[pkpass] photo style unavailable, using boarding pass:", e?.message);
       }
     }
-    if (stripFiles) {
-      // header logo = the Flownto mark (the airline goes in the details below the photo)
+    if (photoFiles) {
+      // header logo = the real Flownto mark (the airline goes in the details)
       const baseIcons = await loadPassIcons();
       for (const k of ["logo.png", "logo@2x.png", "logo@3x.png"]) if (baseIcons[k]) icons[k] = baseIcons[k];
       delete passData.boardingPass;
       passData.description = "Flight ticket";
       passData.logoText = "FLOWNTO";
+      passData.labelColor = "rgb(232, 201, 122)";
       const tier = has(flight.tier) ? String(flight.tier).slice(0, 18) : null;
       const dur = has(flight.duration) ? flight.duration : null;
       const dep = (() => { const b = has(flight.departure) ? flight.departure : null; return b && depGmtTag && /^\d{1,2}:\d{2}$/.test(String(b).trim()) ? `${String(b).trim()} ${depGmtTag}` : b; })();
-      const route = `${s(flight.from, "—")} → ${s(flight.to, "—")}`;
-      const routeLabel = (has(flight.fromCity) && has(flight.toCity)) ? `${String(flight.fromCity).toUpperCase()}  →  ${String(flight.toCity).toUpperCase()}` : "";
-      passData.storeCard = {
-        headerFields: [fld("tier", "TRAVELLER TIER", tier)].filter(Boolean),
-        primaryFields: [{ key: "route", label: routeLabel, value: route }],
-        secondaryFields: [
-          fld("passenger", "PASSENGER", passenger ? String(passenger).toUpperCase() : null),
-          fld("airline", "AIRLINE", flight.airline),
-          fld("flight", "FLIGHT", flightNo || null),
-        ].filter(Boolean),
-        auxiliaryFields: [
-          fld("date", "DATE", dateStr),
-          fld("depart", "DEPARTS", dep),
-          fld("duration", "DURATION", dur),
-        ].filter(Boolean),
-        backFields: [
-          fld("seat", "Seat", flight.seat),
-          fld("gate", "Gate", flight.gate),
-          fld("terminal", "Terminal", flight.terminal),
-          fld("bookingref", "Booking Reference", has(flight.pnr) ? flight.pnr : flight.bookingRef),
-          fld("arrival", "Arrival Time", flight.arrival),
-          ...(realBcbp ? [] : [{ key: "keepsake", label: "Note", value: "A keepsake of your trip from Flownto. It is not valid for boarding: use your airline's own boarding pass at the airport." }]),
-          { key: "note", label: "Generated by", value: "Flownto · flownto.app" },
-        ].filter(Boolean),
-      };
-      // a Flownto code at the bottom (opens flownto.app when scanned): clearly ours, never a fake boarding barcode
-      if (!realBcbp) passData.barcodes = [{ format: "PKBarcodeFormatPDF417", message: "https://flownto.app", messageEncoding: "iso-8859-1", altText: "FLOWNTO · JOURNAL LOGS" }];
+      const pax = passenger ? String(passenger).toUpperCase() : null;
+      const airlineFlight = [has(flight.airline) ? String(flight.airline).trim() : "", flightNo].filter(Boolean).join(" · ");
+      const back = [
+        fld("seat", "Seat", flight.seat),
+        fld("gate", "Gate", flight.gate),
+        fld("terminal", "Terminal", flight.terminal),
+        fld("bookingref", "Booking Reference", has(flight.pnr) ? flight.pnr : flight.bookingRef),
+        fld("arrival", "Arrival Time", flight.arrival),
+        ...(realBcbp ? [] : [{ key: "keepsake", label: "Note", value: "A keepsake of your trip from Flownto. It is not valid for boarding: use your airline's own boarding pass at the airport." }]),
+        { key: "note", label: "Generated by", value: "Flownto · flownto.app" },
+      ].filter(Boolean);
+      const header = [fld("tier", "TRAVELLER TIER", tier)].filter(Boolean);
+      if (passStyle === "immersive") {
+        passData.eventTicket = {
+          headerFields: header,
+          primaryFields: [
+            { key: "from", label: s(flight.fromCity, "FROM").toUpperCase(), value: s(flight.from, "—") },
+            { key: "to",   label: s(flight.toCity, "TO").toUpperCase(),     value: s(flight.to, "—") },
+          ],
+          secondaryFields: [fld("depart", "DEPARTS", dep), fld("duration", "DURATION", dur), fld("date", "DATE", dateStr)].filter(Boolean),
+          auxiliaryFields: [fld("airline", "AIRLINE", airlineFlight || null), fld("passenger", "PASSENGER", pax)].filter(Boolean),
+          backFields: back,
+        };
+      } else {
+        // storeCard puts secondary + auxiliary in ONE row (max 4), so keep it to four essentials
+        passData.storeCard = {
+          headerFields: header,
+          primaryFields: [{ key: "route", label: "", value: `${s(flight.from, "—")}  →  ${s(flight.to, "—")}` }],
+          secondaryFields: [fld("passenger", "PASSENGER", pax), fld("airline", "AIRLINE", airlineFlight || null)].filter(Boolean),
+          auxiliaryFields: [fld("date", "DATE", dateStr), fld("depart", "DEPARTS", dep)].filter(Boolean),
+          backFields: [fld("duration", "Duration", dur), ...back].filter(Boolean),
+        };
+      }
+      if (realBcbp) passData.barcodes = [{ format: "PKBarcodeFormatQR", message: realBcbp, messageEncoding: "iso-8859-1", altText: s(flight.pnr, s(flight.bookingRef, "Boarding Pass")) }];
+      else delete passData.barcodes;
     }
 
     const passBuffers = {
       "pass.json": Buffer.from(JSON.stringify(passData)),
       ...icons,
-      ...(stripFiles || {}),
+      ...(photoFiles || {}),
     };
 
     let pass, buffer;
