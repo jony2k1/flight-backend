@@ -2283,10 +2283,10 @@ function passHHMM(t) {
 // ── Wallet ticket artwork helpers ───────────────────────────────────────────────────────────
 // Text on the strip is drawn as vector paths from a bundled font (Inter, OFL) with opentype.js, so it looks the same on every
 // server regardless of the fonts installed there.
-const _fonts = {};
+const _fonts = {}; let _fontErr = "";
 function passFont(w) {
   if (_fonts[w]) return _fonts[w];
-  try { _fonts[w] = require("opentype.js").loadSync(require("path").join(__dirname, "assets", "fonts", `inter-${w}.woff`)); } catch (e) { console.warn("[pkpass] font", w, e?.message); _fonts[w] = null; }
+  try { _fonts[w] = require("opentype.js").loadSync(require("path").join(__dirname, "assets", "fonts", `inter-${w}.woff`)); } catch (e) { console.warn("[pkpass] font", w, e?.message); _fontErr = String(e?.message || e).slice(0, 200); _fonts[w] = null; }
   return _fonts[w];
 }
 // returns { d, w } : SVG path data for the text and its advance width; anchor "start" | "end" | "middle"
@@ -2349,6 +2349,7 @@ async function whiteLogoPng(buf, size) {
   return sharp(out, { raw: { width: info.width, height: info.height, channels: 4 } }).png().toBuffer();
 }
 
+app.get("/pkpass-debug", (req, res) => { const f = passFont(700); res.json({ fontLoaded: !!f, error: _fontErr, dir: require("fs").existsSync(require("path").join(__dirname, "assets", "fonts")) ? require("fs").readdirSync(require("path").join(__dirname, "assets", "fonts")) : null }); });
 // Sample pass for design checks: open https://<backend>/pkpass-demo?style=ticket (or style=boarding) in Safari on an iPhone.
 // Fixed sample flight, no user data. Remove once the Wallet design is final.
 app.get("/pkpass-demo", async (req, res) => {
