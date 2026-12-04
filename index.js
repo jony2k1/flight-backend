@@ -2325,7 +2325,8 @@ function ticketTextSvg(W, H, o) {
   }
   if (o.depTime) { const t = textPathD(o.depTime, M, timeY, 42, 500, 1); parts.push(fill(t.d, "#ffffff", 0.9)); }
   if (o.arrTime) { const t = textPathD(o.arrTime, W - M, timeY, 42, 500, 1, "end"); parts.push(fill(t.d, "#ffffff", 0.9)); }
-  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${parts.join("")}</svg>`);
+  const shadow = parts.map((p) => p.replace(/fill="#[0-9a-fA-F]{3,6}"/g, 'fill="#000"').replace(/stroke="#fff"/g, 'stroke="#000"'));
+  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><defs><filter id="sh" x="-5%" y="-10%" width="110%" height="120%"><feGaussianBlur stdDeviation="7"/></filter></defs><g filter="url(#sh)" opacity="0.75">${shadow.join("")}</g><g filter="url(#sh)" opacity="0.5">${shadow.join("")}</g>${parts.join("")}</svg>`);
 }
 
 // Airline brand colours for the pass background (white text on top). Unknown airlines keep the navy.
@@ -2372,7 +2373,7 @@ app.get("/pkpass-demo", async (req, res) => {
     };
     const k = SAMPLES[String(req.query.to || "jed")] ? String(req.query.to || "jed") : "jed";
     const { gmt, utc, ...f } = SAMPLES[k];
-    const sample = { ...f, class: "Economy", tier: "Cloud Rider", depEpoch: Date.parse(utc), depGmt: gmt,
+    const sample = { ...f, class: "Economy", tier: /^[A-Za-z. ]{2,18}$/.test(String(req.query.tier || "")) ? String(req.query.tier) : "Cloud Rider", depEpoch: Date.parse(utc), depGmt: gmt,
       passStyle: req.query.style === "boarding" ? "" : (req.query.style === "immersive" ? "immersive" : "ticket"), passTheme: req.query.theme === "airline" ? "airline" : "flownto" };
     const r = await axios.post(`http://127.0.0.1:${PORT}/generate-pkpass`, { flight: sample, passenger: "AMAN" }, { responseType: "arraybuffer", timeout: 40000 });
     res.setHeader("Content-Type", "application/vnd.apple.pkpass");
@@ -2442,7 +2443,7 @@ app.post("/generate-pkpass", async (req, res) => {
     // Only trust a real absolute departure moment (the app computes it in the airport's own time zone).
     // The old code read the airport's local clock as if it were UTC, which put the lock-screen reminder hours off.
     const depEpochMs = Number(flight.depEpoch);
-    const relevantDate = Number.isFinite(depEpochMs) && depEpochMs > 946684800000 && depEpochMs < 4102444800000
+    const relevantDate = Number.isFinite(depEpochMs) && depEpochMs > 946684800000 && depEpochMs < 4102444800000 && depEpochMs > Date.now() - 12 * 3600 * 1000
       ? new Date(depEpochMs).toISOString().replace(/\.\d{3}Z$/, "Z") : null;
     const depGmtTag = /^GMT([+-]\d{1,2}(:\d{2})?)?$/.test(String(flight.depGmt || "")) ? String(flight.depGmt) : "";
 
@@ -2594,7 +2595,7 @@ app.post("/generate-pkpass", async (req, res) => {
             depTime: hhmm(flight.departure), arrTime: hhmm(flight.arrival), tier: has(flight.tier) ? String(flight.tier).slice(0, 18) : "",
             flightLabel: (airlineIata && Number.isFinite(flightNum)) ? `${airlineIata} ${flightNum}` : s(flight.flightNumber, ""),
           });
-          const big = await shaded(W, H, [[0, 0.58], [0.2, 0.22], [0.5, 0.42], [0.8, 0.78], [1, 0.95]], text);
+          const big = await shaded(W, H, [[0, 0.78], [0.25, 0.55], [0.5, 0.45], [0.8, 0.80], [1, 0.95]], text);
           photoFiles = {
             "strip@3x.png": big,
             "strip@2x.png": await sharp(big).resize(750, 288).png().toBuffer(),
