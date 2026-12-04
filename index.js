@@ -1283,16 +1283,20 @@ function alertBudget() {
     const left = usage.unitsRemaining, rs = Number(Object.entries(usage.rateHeaders || {}).find(([k]) => /unit/.test(k) && /reset/.test(k))?.[1]);
     if (left != null && Number.isFinite(rs) && rs > 0) return Math.max(40, Math.floor((left / Math.max(1, rs / 86400)) * 0.5));
   } catch {}
-  return 80;
+  // Direct Starter = 40,000 units/month (~1,300/day): the alert poller may use about half of a day's share. Unknown remaining
+  // units (the direct API does not send them) therefore fall back to this daily allowance. Override with ADB_ALERT_UNITS_PER_DAY.
+  return Number(process.env.ADB_ALERT_UNITS_PER_DAY) || (process.env.ADB_AUTH_HEADER ? 600 : 80);
 }
 const LOW_UNITS = 400;     // below this, keep the remaining units for core flight lookups only
 // AeroDataBox allows ~1 request per second. The app fires several lookups at once (flight, airport, aircraft, delays) and the push
 // poller shares the same key, so bursts used to earn a 429 — which then paused EVERY lookup for 15 min ("service is busy").
 // Now every call takes a slot ≥ 1.1 s after the previous one, and a per-second 429 is retried once instead of pausing.
 let adbNextSlot = 0;
+// RapidAPI Pro allowed 1 request/s; the direct Starter plan allows 5/s, so the gap can shrink (override with ADB_MIN_GAP_MS).
+const ADB_GAP_MS = Number(process.env.ADB_MIN_GAP_MS) || (process.env.ADB_AUTH_HEADER ? 300 : 1100);
 async function adbPace() {
   const now = Date.now(), at = Math.max(now, adbNextSlot);
-  adbNextSlot = at + 1100;
+  adbNextSlot = at + ADB_GAP_MS;
   if (at > now) await new Promise((r) => setTimeout(r, at - now));
 }
 async function adbGet(url, cfg = {}) {
