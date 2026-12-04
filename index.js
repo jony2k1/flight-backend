@@ -2607,7 +2607,7 @@ app.post("/generate-pkpass", async (req, res) => {
             depTime: hhmm(flight.departure), arrTime: hhmm(flight.arrival), tier: has(flight.tier) ? String(flight.tier).slice(0, 18) : "",
             flightLabel: (airlineIata && Number.isFinite(flightNum)) ? `${airlineIata} ${flightNum}` : s(flight.flightNumber, ""),
           });
-          const big = await shaded(W, H, [[0, 0.92], [0.22, 0.52], [0.5, 0.42], [0.78, 0.82], [1, 1]], text);
+          const big = await shaded(W, H, [[0, 0.78], [0.25, 0.55], [0.5, 0.45], [0.8, 0.80], [1, 0.95]], text);
           photoFiles = {
             "strip@3x.png": big,
             "strip@2x.png": await sharp(big).resize(750, 288).png().toBuffer(),
