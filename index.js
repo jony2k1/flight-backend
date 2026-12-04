@@ -2280,6 +2280,75 @@ function passHHMM(t) {
   let h = +m[1]; const mi = m[2] ? +m[2] : 0; if (m[3] === "PM" && h < 12) h += 12; if (m[3] === "AM" && h === 12) h = 0;
   return h >= 0 && h <= 23 && mi >= 0 && mi <= 59 ? `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}` : null;
 }
+// ── Wallet ticket artwork helpers ───────────────────────────────────────────────────────────
+// Text on the strip is drawn as vector paths from a bundled font (Inter, OFL) with opentype.js, so it looks the same on every
+// server regardless of the fonts installed there.
+const _fonts = {};
+function passFont(w) {
+  if (_fonts[w]) return _fonts[w];
+  try { _fonts[w] = require("opentype.js").loadSync(require("path").join(__dirname, "assets", "fonts", `inter-${w}.woff`)); } catch (e) { console.warn("[pkpass] font", w, e?.message); _fonts[w] = null; }
+  return _fonts[w];
+}
+// returns { d, w } : SVG path data for the text and its advance width; anchor "start" | "end" | "middle"
+function textPathD(text, x, y, size, weight, spacing = 0, anchor = "start") {
+  const f = passFont(weight); if (!f || !text) return { d: "", w: 0 };
+  const opts = { letterSpacing: spacing / size };
+  const w = f.getAdvanceWidth(text, size, opts);
+  const x0 = anchor === "end" ? x - w : anchor === "middle" ? x - w / 2 : x;
+  return { d: f.getPath(text, x0, y, size, opts).toPathData(1), w, x0 };
+}
+const clip = (t, n) => { t = String(t || ""); return t.length > n ? t.slice(0, n - 1).trim() + "…" : t; };
+
+// The strip's artwork: small brand line on top, then city names above big airport codes, a dashed plane line between them,
+// and the clock times under the codes (the "boarding pass" look, drawn over the destination photo).
+function ticketTextSvg(W, H, o) {
+  const M = 56, parts = [];
+  const add = (t) => { if (t.d) parts.push(t); };
+  const fill = (d, color, op = 1) => d ? `<path d="${d}" fill="${color}" fill-opacity="${op}"/>` : "";
+  const brand = textPathD("FLOWNTO", M, 74, 30, 800, 7); parts.push(fill(brand.d, "#e8c97a"));
+  if (o.tier) { const t = textPathD(String(o.tier).toUpperCase(), W - M, 74, 28, 700, 5, "end"); parts.push(fill(t.d, "#ffffff", 0.85)); }
+  const cy = 186, codeY = 338, timeY = 400;
+  const c1 = textPathD(clip(String(o.fromCity || "").toUpperCase(), 17), M, cy, 33, 700, 6); parts.push(fill(c1.d, "#ffffff", 0.88));
+  const c2 = textPathD(clip(String(o.toCity || "").toUpperCase(), 17), W - M, cy, 33, 700, 6, "end"); parts.push(fill(c2.d, "#ffffff", 0.88));
+  const k1 = textPathD(String(o.from || ""), M - 6, codeY, 158, 800, -2); parts.push(fill(k1.d, "#ffffff"));
+  const k2 = textPathD(String(o.to || ""), W - M + 6, codeY, 158, 800, -2, "end"); parts.push(fill(k2.d, "#ffffff"));
+  // dashed line + plane between the two codes
+  const lx1 = M + k1.w + 36, lx2 = W - M - k2.w - 36, ly = codeY - 66;
+  if (lx2 - lx1 > 120) {
+    const mid = (lx1 + lx2) / 2;
+    parts.push(`<line x1="${lx1}" y1="${ly}" x2="${mid - 44}" y2="${ly}" stroke="#fff" stroke-opacity="0.55" stroke-width="5" stroke-dasharray="3 14" stroke-linecap="round"/>`);
+    parts.push(`<line x1="${mid + 44}" y1="${ly}" x2="${lx2}" y2="${ly}" stroke="#fff" stroke-opacity="0.55" stroke-width="5" stroke-dasharray="3 14" stroke-linecap="round"/>`);
+    // plane (nose to the right), ~60px
+    parts.push(`<g transform="translate(${mid} ${ly}) scale(2.6) rotate(45) translate(-12 -12)"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21 4 19 4s-2 1-3.5 2.5L11 8 2.8 6.2l-.9.9 6.4 3.6-3.3 3.3L2 13l-1 1 3 2 2 3 1-1-.5-2.5 3.3-3.3 3.6 6.4.9-.9z" fill="#fff" fill-opacity="0.95"/></g>`);
+  }
+  if (o.depTime) { const t = textPathD(o.depTime, M, timeY, 42, 500, 1); parts.push(fill(t.d, "#ffffff", 0.9)); }
+  if (o.arrTime) { const t = textPathD(o.arrTime, W - M, timeY, 42, 500, 1, "end"); parts.push(fill(t.d, "#ffffff", 0.9)); }
+  return Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}">${parts.join("")}</svg>`);
+}
+
+// Airline brand colours for the pass background (white text on top). Unknown airlines keep the navy.
+const AIRLINE_BRAND = {
+  SV: [0, 120, 62], EK: [190, 20, 30], QR: [92, 6, 50], EY: [128, 96, 22], AI: [170, 30, 40], "6E": [38, 52, 140], IX: [200, 30, 40],
+  UO: [110, 40, 130], CX: [0, 90, 72], SQ: [0, 38, 107], TK: [180, 10, 12], BA: [20, 60, 120], LH: [5, 22, 77], AA: [8, 90, 160],
+  DL: [0, 41, 92], UA: [0, 41, 150], AF: [0, 33, 87], KL: [0, 110, 170], QF: [200, 0, 25], VS: [190, 10, 10], G9: [190, 16, 46],
+  XY: [0, 110, 160], FZ: [190, 50, 25], WY: [150, 24, 44], GF: [120, 80, 20], MS: [0, 32, 91], SG: [190, 40, 30], QP: [200, 80, 10],
+  VJ: [190, 25, 30], TG: [70, 20, 100], MH: [20, 40, 100], EI: [0, 110, 80], FR: [10, 50, 140], U2: [200, 80, 0], NH: [20, 40, 110], JL: [150, 20, 30],
+};
+// White silhouette of an airline logo (transparent background), or null when the logo is a full-bleed colour tile (then keep it as is).
+async function whiteLogoPng(buf, size) {
+  const { data, info } = await sharp(buf).ensureAlpha().resize(size, size, { fit: "contain", background: { r: 255, g: 255, b: 255, alpha: 1 } }).raw().toBuffer({ resolveWithObject: true });
+  const px = (x, y) => { const i = (y * info.width + x) * 4; return (data[i] + data[i + 1] + data[i + 2]) / 3; };
+  const corners = [px(1, 1), px(info.width - 2, 1), px(1, info.height - 2), px(info.width - 2, info.height - 2)];
+  if (corners.reduce((a, b) => a + b, 0) / 4 < 240) return null;
+  const out = Buffer.alloc(data.length);
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    const a = Math.max(0, Math.min(1, ((255 - lum) / 255) * 1.5));
+    out[i] = out[i + 1] = out[i + 2] = 255; out[i + 3] = Math.round(a * 255 * (data[i + 3] / 255));
+  }
+  return sharp(out, { raw: { width: info.width, height: info.height, channels: 4 } }).png().toBuffer();
+}
+
 // Sample pass for design checks: open https://<backend>/pkpass-demo?style=ticket (or style=boarding) in Safari on an iPhone.
 // Fixed sample flight, no user data. Remove once the Wallet design is final.
 app.get("/pkpass-demo", async (req, res) => {
@@ -2293,7 +2362,7 @@ app.get("/pkpass-demo", async (req, res) => {
     const k = SAMPLES[String(req.query.to || "jed")] ? String(req.query.to || "jed") : "jed";
     const { gmt, utc, ...f } = SAMPLES[k];
     const sample = { ...f, class: "Economy", tier: "Cloud Rider", depEpoch: Date.parse(utc), depGmt: gmt,
-      passStyle: req.query.style === "boarding" ? "" : (req.query.style === "immersive" ? "immersive" : "ticket") };
+      passStyle: req.query.style === "boarding" ? "" : (req.query.style === "immersive" ? "immersive" : "ticket"), passTheme: req.query.theme === "flownto" ? "flownto" : "airline" };
     const r = await axios.post(`http://127.0.0.1:${PORT}/generate-pkpass`, { flight: sample, passenger: "AMAN" }, { responseType: "arraybuffer", timeout: 40000 });
     res.setHeader("Content-Type", "application/vnd.apple.pkpass");
     res.send(Buffer.from(r.data));
@@ -2356,7 +2425,7 @@ app.post("/generate-pkpass", async (req, res) => {
     const fld = (key, label, value, extra = {}) => has(value) ? { key, label, value: String(value).trim(), ...extra } : null;
 
     const flightNo   = s(flight.flightNumber, "");
-    const airlineIata = String(flight.flightNumber || "").replace(/[^A-Za-z]/g, "").slice(0, 2).toUpperCase();
+    const airlineIata = ((String(flight.flightNumber || "").toUpperCase().replace(/[\s-]/g, "").match(/^([A-Z0-9]{2})\d/) || [])[1]) || String(flight.flightNumber || "").replace(/[^A-Za-z]/g, "").slice(0, 2).toUpperCase();
     const flightNum   = parseInt(String(flight.flightNumber || "").replace(/\D/g, ""), 10);
     const isoDay = passIsoDate(flight.date);
     // Only trust a real absolute departure moment (the app computes it in the airport's own time zone).
@@ -2478,10 +2547,13 @@ app.post("/generate-pkpass", async (req, res) => {
     // ── Premium styles ───────────────────────────────────────────────────────────────────────
     // Wallet's boardingPass layout cannot show a photo. Two photo layouts are offered, chosen by flight.passStyle:
     //   "immersive": eventTicket with the destination country's photo as the full-card background (Wallet blurs it).
-    //   "ticket":    storeCard with a tall photo strip under the header.
+    //   "ticket":    storeCard with a tall photo strip; the route (city names, big codes, times) is drawn INTO the strip,
+    //                the pass takes the airline's colour and a white (transparent) airline logo (flight.passTheme "airline"),
+    //                or the Flownto navy + Flownto logo (passTheme "flownto").
     // Any failure (no Pexels key, photo fetch, sharp) keeps the normal boarding pass.
     const passStyle = String(flight.passStyle || "");
-    let photoFiles = null;
+    const theme = String(flight.passTheme || "airline");
+    let photoFiles = null, brandRgb = null, whiteLogo = null;
     if (passStyle === "immersive" || passStyle === "ticket") {
       try {
         const place = String(flight.toCountry || flight.toCity || "").trim();
@@ -2491,13 +2563,12 @@ app.post("/generate-pkpass", async (req, res) => {
         const ph = (pr.data?.photos || [])[0];
         if (!ph) throw new Error("no photo");
         const base = String(ph.src?.original || ph.src?.large2x || "").split("?")[0];
-        const shaded = async (W, H, stops) => {
+        const shaded = async (W, H, stops, overlay) => {
           const img = await axios.get(`${base}?auto=compress&cs=tinysrgb&fit=crop&w=${W}&h=${H}`, { responseType: "arraybuffer", timeout: 9000 });
           const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">${stops.map(([o, a]) => `<stop offset="${o}" stop-color="#0a1424" stop-opacity="${a}"/>`).join("")}</linearGradient></defs><rect width="${W}" height="${H}" fill="url(#g)"/></svg>`);
-          return sharp(Buffer.from(img.data)).resize(W, H, { fit: "cover" }).composite([{ input: svg }]).png().toBuffer();
+          return sharp(Buffer.from(img.data)).resize(W, H, { fit: "cover" }).composite([{ input: svg }, ...(overlay ? [{ input: overlay }] : [])]).png().toBuffer();
         };
         if (passStyle === "immersive") {
-          // portrait crop; Wallet scales it to the whole card and blurs it, so keep it dark enough for white text
           const big = await shaded(540, 660, [[0, 0.30], [0.5, 0.45], [1, 0.72]]);
           photoFiles = {
             "background@3x.png": big,
@@ -2505,31 +2576,58 @@ app.post("/generate-pkpass", async (req, res) => {
             "background.png":    await sharp(big).resize(180, 220).png().toBuffer(),
           };
         } else {
-          const big = await shaded(1125, 432, [[0, 0.55], [0.18, 0.12], [0.55, 0.28], [0.85, 0.72], [1, 0.97]]);
+          const W = 1125, H = 432;
+          const hhmm = (v) => { const m = String(v || "").match(/(\d{1,2}):(\d{2})/); return m ? `${m[1].padStart(2, "0")}:${m[2]}` : ""; };
+          const text = ticketTextSvg(W, H, {
+            from: s(flight.from, ""), to: s(flight.to, ""), fromCity: has(flight.fromCity) ? flight.fromCity : "", toCity: has(flight.toCity) ? flight.toCity : "",
+            depTime: hhmm(flight.departure), arrTime: hhmm(flight.arrival), tier: has(flight.tier) ? String(flight.tier).slice(0, 18) : "",
+          });
+          const big = await shaded(W, H, [[0, 0.58], [0.2, 0.22], [0.5, 0.42], [0.8, 0.78], [1, 0.95]], text);
           photoFiles = {
             "strip@3x.png": big,
             "strip@2x.png": await sharp(big).resize(750, 288).png().toBuffer(),
             "strip.png":    await sharp(big).resize(375, 144).png().toBuffer(),
           };
+          if (theme === "airline" && AIRLINE_BRAND[airlineIata]) {
+            brandRgb = AIRLINE_BRAND[airlineIata];
+            try {
+              const lr = await axios.get(`https://images.kiwi.com/airlines/128x128/${airlineIata}.png`, { responseType: "arraybuffer", timeout: 6000 });
+              const lb = Buffer.from(lr.data);
+              const w1 = await whiteLogoPng(lb, 150);
+              if (w1) whiteLogo = { "logo@3x.png": w1, "logo@2x.png": await sharp(w1).resize(100, 100).png().toBuffer(), "logo.png": await sharp(w1).resize(50, 50).png().toBuffer() };
+            } catch (e) { console.warn("[pkpass] white logo:", e?.message); }
+          }
         }
       } catch (e) {
         console.warn("[pkpass] photo style unavailable, using boarding pass:", e?.message);
       }
     }
     if (photoFiles) {
-      // header logo = the real Flownto mark (the airline goes in the details)
       const baseIcons = await loadPassIcons();
-      for (const k of ["logo.png", "logo@2x.png", "logo@3x.png"]) if (baseIcons[k]) icons[k] = baseIcons[k];
+      const useAirline = !!(brandRgb && whiteLogo);
+      // header logo: the airline's white logo on the airline colour, otherwise the real Flownto mark on navy
+      for (const k of ["logo.png", "logo@2x.png", "logo@3x.png"]) {
+        const v = useAirline ? whiteLogo[k] : baseIcons[k];
+        if (v) icons[k] = v;
+      }
       delete passData.boardingPass;
       passData.description = "Flight ticket";
-      passData.logoText = "FLOWNTO";
-      passData.labelColor = "rgb(232, 201, 122)";
+      passData.logoText = useAirline ? s(flight.airline, "") : "FLOWNTO";
+      if (useAirline) {
+        passData.backgroundColor = `rgb(${brandRgb.join(", ")})`;
+        const tint = brandRgb.map((c) => Math.round(c * 0.25 + 255 * 0.75));
+        passData.labelColor = `rgb(${tint.join(", ")})`;
+      } else passData.labelColor = "rgb(232, 201, 122)";
       const tier = has(flight.tier) ? String(flight.tier).slice(0, 18) : null;
       const dur = has(flight.duration) ? flight.duration : null;
       const dep = (() => { const b = has(flight.departure) ? flight.departure : null; return b && depGmtTag && /^\d{1,2}:\d{2}$/.test(String(b).trim()) ? `${String(b).trim()} ${depGmtTag}` : b; })();
       const pax = passenger ? String(passenger).toUpperCase() : null;
       const airlineFlight = [has(flight.airline) ? String(flight.airline).trim() : "", flightNo].filter(Boolean).join(" · ");
+      const flightLabel = airlineIata && Number.isFinite(flightNum) ? `${airlineIata} ${flightNum}` : (flightNo || null);
       const back = [
+        fld("route", "Route", (has(flight.fromCity) && has(flight.toCity)) ? `${flight.fromCity} → ${flight.toCity}` : null),
+        fld("airline", "Airline", flight.airline),
+        fld("depart", "Departs", dep),
         fld("seat", "Seat", flight.seat),
         fld("gate", "Gate", flight.gate),
         fld("terminal", "Terminal", flight.terminal),
@@ -2538,23 +2636,22 @@ app.post("/generate-pkpass", async (req, res) => {
         ...(realBcbp ? [] : [{ key: "keepsake", label: "Note", value: "A keepsake of your trip from Flownto. It is not valid for boarding: use your airline's own boarding pass at the airport." }]),
         { key: "note", label: "Generated by", value: "Flownto · flownto.app" },
       ].filter(Boolean);
-      const header = [fld("tier", "TRAVELLER TIER", tier)].filter(Boolean);
+      const header = [fld("flight", "FLIGHT", flightLabel)].filter(Boolean);
       if (passStyle === "immersive") {
         passData.eventTicket = {
-          headerFields: header,
+          headerFields: [fld("tier", "TRAVELLER TIER", tier)].filter(Boolean),
           primaryFields: [{ key: "route", label: (has(flight.fromCity) && has(flight.toCity)) ? `${String(flight.fromCity).toUpperCase()}  →  ${String(flight.toCity).toUpperCase()}` : "ROUTE", value: `${s(flight.from, "—")} → ${s(flight.to, "—")}` }],
           secondaryFields: [fld("depart", "DEPARTS", dep), fld("duration", "DURATION", dur), fld("date", "DATE", dateStr)].filter(Boolean),
           auxiliaryFields: [fld("airline", "AIRLINE", airlineFlight || null), fld("passenger", "PASSENGER", pax)].filter(Boolean),
           backFields: back,
         };
       } else {
-        // storeCard puts secondary + auxiliary in ONE row (max 4), so keep it to four essentials
+        // the route is already drawn into the strip; storeCard puts secondary + auxiliary in ONE row (max 4)
         passData.storeCard = {
           headerFields: header,
-          primaryFields: [{ key: "route", label: "", value: `${s(flight.from, "—")} → ${s(flight.to, "—")}` }],
-          secondaryFields: [fld("passenger", "PASSENGER", pax), fld("airline", "AIRLINE", airlineFlight || null)].filter(Boolean),
-          auxiliaryFields: [fld("date", "DATE", dateStr), fld("depart", "DEPARTS", dep)].filter(Boolean),
-          backFields: [fld("cities", "Route", (has(flight.fromCity) && has(flight.toCity)) ? `${flight.fromCity} → ${flight.toCity}` : null), fld("duration", "Duration", dur), ...back].filter(Boolean),
+          secondaryFields: [fld("passenger", "PASSENGER", pax), fld("date", "DATE", dateStr)].filter(Boolean),
+          auxiliaryFields: [fld("duration", "DURATION", dur), fld("seat", "SEAT", has(flight.seat) ? flight.seat : (flight.class || "Economy"))].filter(Boolean),
+          backFields: back,
         };
       }
       if (realBcbp) passData.barcodes = [{ format: "PKBarcodeFormatQR", message: realBcbp, messageEncoding: "iso-8859-1", altText: s(flight.pnr, s(flight.bookingRef, "Boarding Pass")) }];
