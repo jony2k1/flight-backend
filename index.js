@@ -2284,14 +2284,22 @@ function passHHMM(t) {
 // Fixed sample flight, no user data. Remove once the Wallet design is final.
 app.get("/pkpass-demo", async (req, res) => {
   try {
-    const sample = { flightNumber: "SV1484", airline: "Saudia", from: "JED", to: "AQI", fromCity: "Jeddah", toCity: "Hafr Al-Batin", toCountry: "Saudi Arabia",
-      date: "2026-12-10", departure: "09:20", arrival: "11:05", duration: "1h 45m", seat: "14A", gate: "A4", class: "Economy",
-      depEpoch: Date.parse("2026-12-10T06:20:00Z"), depGmt: "GMT+3", tier: "Cloud Rider", passStyle: req.query.style === "boarding" ? "" : (req.query.style === "ticket" ? "ticket" : "immersive") };
+    const SAMPLES = {
+      jed: { flightNumber: "SV1484", airline: "Saudia", from: "JED", to: "AQI", fromCity: "Jeddah", toCity: "Hafr Al-Batin", toCountry: "Saudi Arabia", date: "2026-12-10", departure: "09:20", arrival: "11:05", duration: "1h 45m", seat: "14A", gate: "A4", gmt: "GMT+3", utc: "2026-12-10T06:20:00Z" },
+      bom: { flightNumber: "EK500", airline: "Emirates", from: "DXB", to: "BOM", fromCity: "Dubai", toCity: "Mumbai", toCountry: "India", date: "2026-12-12", departure: "08:30", arrival: "13:10", duration: "3h 10m", seat: "22F", gate: "B12", gmt: "GMT+4", utc: "2026-12-12T04:30:00Z" },
+      jfk: { flightNumber: "BA117", airline: "British Airways", from: "LHR", to: "JFK", fromCity: "London", toCity: "New York", toCountry: "United States", date: "2026-12-14", departure: "10:25", arrival: "13:15", duration: "8h 50m", seat: "31A", gate: "", gmt: "GMT", utc: "2026-12-14T10:25:00Z" },
+      syd: { flightNumber: "SQ231", airline: "Singapore Airlines", from: "SIN", to: "SYD", fromCity: "Singapore", toCity: "Sydney", toCountry: "Australia", date: "2026-12-16", departure: "23:55", arrival: "09:15", duration: "7h 20m", seat: "40K", gate: "C7", gmt: "GMT+8", utc: "2026-12-16T15:55:00Z" },
+    };
+    const k = SAMPLES[String(req.query.to || "jed")] ? String(req.query.to || "jed") : "jed";
+    const { gmt, utc, ...f } = SAMPLES[k];
+    const sample = { ...f, class: "Economy", tier: "Cloud Rider", depEpoch: Date.parse(utc), depGmt: gmt,
+      passStyle: req.query.style === "boarding" ? "" : (req.query.style === "immersive" ? "immersive" : "ticket") };
     const r = await axios.post(`http://127.0.0.1:${PORT}/generate-pkpass`, { flight: sample, passenger: "AMAN" }, { responseType: "arraybuffer", timeout: 40000 });
     res.setHeader("Content-Type", "application/vnd.apple.pkpass");
     res.send(Buffer.from(r.data));
   } catch (e) { res.status(500).send("demo failed: " + (e?.message || "")); }
 });
+
 
 app.post("/generate-pkpass", async (req, res) => {
   try {
