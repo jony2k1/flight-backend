@@ -2727,6 +2727,114 @@ async function tpPartnerLink(url) {
   return out;
 }
 
+// ── PRICE TRACKING (watch a route-month, store a daily fare snapshot, serve the history) ─────────────────────
+// Data = the cached fares behind /flight-prices (Travelpayouts/Aviasales: what travellers searched in the last ~48 h),
+// so the chart is "fares seen", not live prices. The history is ours: every daily snapshot we keep is data nobody else has.
+const PW_RE = /^[A-Z]{3}$/;
+const PW_MONTH = /^\d{4}-\d{2}$/;
+const pwNorm = (q) => ({ from: String(q.from || "").toUpperCase().slice(0, 3), to: String(q.to || "").toUpperCase().slice(0, 3),
+  month: String(q.month || "").slice(0, 7), currency: (/^[a-z]{3}$/i.test(q.currency || "") ? q.currency : "usd").toUpperCase() });
+const pwValid = (w) => PW_RE.test(w.from) && PW_RE.test(w.to) && w.from !== w.to && PW_MONTH.test(w.month);
+
+async function pwSnapshot(w) {
+  const r = await axios.get(`http://127.0.0.1:${PORT}/flight-prices`, { params: { from: w.from, to: w.to, month: w.month, currency: w.currency.toLowerCase() }, timeout: 30000 });
+  const d = r.data;
+  if (!d?.ok || !d.cheapest || !Array.isArray(d.days) || !d.days.length) return { ok: false, reason: "no_fares" };
+  const byDate = {};
+  d.days.forEach((x) => { byDate[x.date] = x.price; });
+  const prices = d.days.map((x) => x.price);
+  const point = {
+    min: d.cheapest.price, minDate: String(d.cheapest.departAt || "").slice(0, 10) || null, airline: d.cheapest.airline || "",
+    transfers: d.cheapest.transfers ?? null, avg: Math.round(prices.reduce((a, b) => a + b, 0) / prices.length), dates: prices.length,
+    byDate, takenAt: new Date().toISOString(),
+  };
+  const day = new Date().toISOString().slice(0, 10);
+  const merged = await firestoreAdmin.appendPricePoint(w, day, point);
+  return { ok: true, day, point: merged };
+}
+
+// the seed list: routes worth recording even before anyone watches them (history starts on day one). Override with PRICE_SEED_ROUTES.
+const PW_SEED = (process.env.PRICE_SEED_ROUTES || "JED-BOM,BOM-JED,DEL-JED,JED-DEL,LKO-JED,DXB-BOM,BOM-DXB,BOM-DEL,DEL-BOM,JFK-LHR,LHR-JFK,LAX-JFK,JFK-LAX,SYD-MEL,MEL-SYD,LAX-SYD,SYD-LAX,SIN-BKK,DXB-LHR,LHR-DXB,DEL-LHR,LHR-DEL,JFK-DEL,DEL-JFK,YYZ-DEL,DOH-LHR,JED-LHR,RUH-DXB,DXB-RUH,DMM-DXB")
+  .split(",").map((x) => x.trim().toUpperCase()).filter((x) => /^[A-Z]{3}-[A-Z]{3}$/.test(x));
+function pwMonths() {
+  const d = new Date(); const out = [];
+  for (let i = 0; i < 2; i++) { const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + i, 1)); out.push(`${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, "0")}`); }
+  return out;
+}
+let pwRunning = false, pwLast = null;
+async function pwRunAll() {
+  if (pwRunning || !firestoreAdmin.enabled()) return pwLast;
+  pwRunning = true;
+  const started = Date.now(); let ok = 0, empty = 0, failed = 0;
+  try {
+    const targets = new Map();
+    for (const w of await firestoreAdmin.listActiveWatchKeys()) targets.set(firestoreAdmin.histKey(w), w);
+    for (const rt of PW_SEED) for (const m of pwMonths()) { const [f, t] = rt.split("-"); const w = { from: f, to: t, month: m, currency: "USD" }; targets.set(firestoreAdmin.histKey(w), w); }
+    const list = [...targets.values()].slice(0, 400);
+    for (const w of list) {
+      try { const r = await pwSnapshot(w); r.ok ? ok++ : empty++; } catch (e) { failed++; console.error("[price-snapshot]", w.from, w.to, w.month, e?.message); }
+      await new Promise((r) => setTimeout(r, 350));   // be polite to the fares API
+    }
+    pwLast = { at: new Date().toISOString(), targets: list.length, ok, empty, failed, ms: Date.now() - started };
+    console.log("[price-snapshot] done", JSON.stringify(pwLast));
+  } finally { pwRunning = false; }
+  return pwLast;
+}
+// every 6 hours while the server is up (first run a few minutes after boot); the secret endpoint below lets an outside cron trigger it too
+if (process.env.PRICE_SNAPSHOT_AUTORUN !== "0") {
+  setTimeout(() => { pwRunAll().catch(() => {}); setInterval(() => pwRunAll().catch(() => {}), 6 * 3600 * 1000); }, 4 * 60 * 1000);
+}
+app.post("/price-snapshot/run", async (req, res) => {
+  const secret = process.env.PRICE_SNAPSHOT_KEY;
+  if (!secret) return res.status(503).json({ ok: false, reason: "not_configured" });
+  if (req.get("x-snapshot-key") !== secret) return res.status(401).json({ ok: false });
+  if (pwRunning) return res.json({ ok: true, running: true, last: pwLast });
+  pwRunAll().catch(() => {});   // runs in the background; poll /price-snapshot/status
+  res.json({ ok: true, started: true });
+});
+app.get("/price-snapshot/status", (req, res) => res.json({ ok: true, running: pwRunning, last: pwLast, seedRoutes: PW_SEED.length, firestore: firestoreAdmin.enabled() }));
+
+app.get("/price-history", async (req, res) => {
+  const w = pwNorm(req.query);
+  if (!pwValid(w)) return res.status(400).json({ ok: false, reason: "bad_request" });
+  if (!firestoreAdmin.enabled()) return res.json({ ok: false, reason: "not_configured" });
+  try {
+    const points = await firestoreAdmin.getPriceHistory(w);
+    // trim the per-date maps unless asked for (keeps the answer small)
+    const slim = req.query.dates === "1" ? points : points.map(({ byDate, ...p }) => p);
+    res.set("Cache-Control", "public, max-age=300");
+    res.json({ ok: true, ...w, points: slim });
+  } catch (e) { res.json({ ok: false, reason: "unavailable" }); }
+});
+
+app.post("/price-watch", async (req, res) => {
+  try {
+    const { idToken } = req.body || {};
+    const w = pwNorm(req.body || {});
+    if (!idToken || !pwValid(w)) return res.status(400).json({ ok: false, reason: "bad_request" });
+    const { id } = await firestoreAdmin.upsertWatch(idToken, w);
+    let snap = null;
+    try { snap = await pwSnapshot(w); } catch {}
+    const points = (await firestoreAdmin.getPriceHistory(w)).map(({ byDate, ...p }) => p);
+    res.json({ ok: true, id, ...w, points, snapshot: snap && snap.ok });
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+app.post("/price-watch/delete", async (req, res) => {
+  try {
+    const { idToken, id } = req.body || {};
+    if (!idToken || !id) return res.status(400).json({ ok: false, reason: "bad_request" });
+    const r = await firestoreAdmin.deleteWatch(idToken, id);
+    res.status(r.deleted ? 200 : 400).json({ ok: r.deleted, reason: r.reason });
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+app.post("/price-watches", async (req, res) => {
+  try {
+    const { idToken } = req.body || {};
+    if (!idToken) return res.status(400).json({ ok: false, reason: "bad_request" });
+    res.json({ ok: true, watches: await firestoreAdmin.listUserWatches(idToken) });
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+
 app.get("/flight-prices", async (req, res) => {
   const from = String(req.query.from || "").toUpperCase().slice(0, 3);
   const to = String(req.query.to || "").toUpperCase().slice(0, 3);

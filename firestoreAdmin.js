@@ -69,4 +69,74 @@ async function cacheSet(key, data) {
   await getFirestore(a).collection("flightInfoCache").doc(key).set({ json: JSON.stringify(data), ts: Date.now() });
 }
 
-module.exports = { enabled, addFlight, deleteFlight, cacheGet, cacheSet };
+
+// ── Price watches + price history (flight price tracking) ─────────────────────────────────────
+// priceWatches/{uid_route}: who watches which route-month. priceHistory/{route-month-currency}: one document
+// per route-month with a daily point map, shared by every watcher (the data is public fare data, not user data).
+// Only the backend touches these collections (Admin SDK), the app reads them through /price-history.
+const histKey = (w) => `${w.from}-${w.to}-${w.month}-${String(w.currency || "USD").toUpperCase()}`;
+
+async function upsertWatch(idToken, w) {
+  const decoded = await verifyIdToken(idToken);
+  const db = getFirestore(getApp());
+  const key = histKey(w);
+  const id = `${decoded.uid}_${key}`;
+  const ref = db.collection("priceWatches").doc(id);
+  const snap = await ref.get();
+  await ref.set({
+    uid: decoded.uid, from: w.from, to: w.to, month: w.month, currency: String(w.currency || "USD").toUpperCase(),
+    key, active: true, updatedAt: new Date().toISOString(),
+    ...(snap.exists ? {} : { createdAt: new Date().toISOString() }),
+  }, { merge: true });
+  return { id, key };
+}
+
+async function deleteWatch(idToken, id) {
+  const decoded = await verifyIdToken(idToken);
+  const db = getFirestore(getApp());
+  const ref = db.collection("priceWatches").doc(String(id));
+  const d = await ref.get();
+  if (!d.exists) return { deleted: false, reason: "not_found" };
+  if (d.data()?.uid !== decoded.uid) return { deleted: false, reason: "not_owner" };
+  await ref.delete();
+  return { deleted: true };
+}
+
+async function listUserWatches(idToken) {
+  const decoded = await verifyIdToken(idToken);
+  const db = getFirestore(getApp());
+  const snap = await db.collection("priceWatches").where("uid", "==", decoded.uid).get();
+  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
+// Distinct route-months that at least one user watches (what the scheduled job has to snapshot).
+async function listActiveWatchKeys() {
+  const db = getFirestore(getApp());
+  const snap = await db.collection("priceWatches").where("active", "==", true).get();
+  const out = new Map();
+  snap.docs.forEach((d) => { const w = d.data(); if (w.key && !out.has(w.key)) out.set(w.key, { from: w.from, to: w.to, month: w.month, currency: w.currency }); });
+  return [...out.values()];
+}
+
+// One point per UTC day: keeps the day's lowest minimum, the latest per-date prices and a sample counter.
+async function appendPricePoint(w, day, point) {
+  const db = getFirestore(getApp());
+  const ref = db.collection("priceHistory").doc(histKey(w));
+  const snap = await ref.get();
+  const prev = snap.exists ? (snap.data().points || {})[day] : null;
+  const merged = prev
+    ? { ...point, min: Math.min(prev.min, point.min), samples: (prev.samples || 1) + 1, firstAt: prev.firstAt || prev.takenAt }
+    : { ...point, samples: 1, firstAt: point.takenAt };
+  await ref.set({ from: w.from, to: w.to, month: w.month, currency: String(w.currency || "USD").toUpperCase(), updatedAt: new Date().toISOString(), points: { [day]: merged } }, { merge: true });
+  return merged;
+}
+
+async function getPriceHistory(w) {
+  const db = getFirestore(getApp());
+  const snap = await db.collection("priceHistory").doc(histKey(w)).get();
+  if (!snap.exists) return [];
+  const pts = snap.data().points || {};
+  return Object.keys(pts).sort().map((day) => ({ day, ...pts[day] }));
+}
+
+module.exports = { enabled, addFlight, deleteFlight, cacheGet, cacheSet, histKey, upsertWatch, deleteWatch, listUserWatches, listActiveWatchKeys, appendPricePoint, getPriceHistory };
