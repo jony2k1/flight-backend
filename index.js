@@ -1309,7 +1309,9 @@ async function adbGet(url, cfg = {}) {
       const h = {}; for (const [k, v] of Object.entries(r.headers || {})) if (/^x-ratelimit|^ratelimit|credit|quota/i.test(k)) h[k.toLowerCase()] = v;
       if (Object.keys(h).length) {
         usage.rateHeaders = h;
-        const k = Object.keys(h).find((x) => /(unit|credit|quota)/.test(x) && /remaining/.test(x));
+        // Direct AeroDataBox also sends x-api-credits-remaining: that is the balance of the separate non-expiring
+        // ADS-B credits (0 for a paid subscription), NOT the monthly units, so it must not drive the low-quota logic.
+        const k = Object.keys(h).find((x) => /(unit|quota)/.test(x) && !/credit/.test(x) && /remaining/.test(x));
         if (k && Number.isFinite(+h[k])) usage.unitsRemaining = +h[k];
       }
     } catch {}
