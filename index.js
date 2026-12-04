@@ -2359,6 +2359,8 @@ app.get("/pkpass-debug", (req, res) => {
     const fp = require("path").join(__dirname, "assets", "fonts", "inter-700.woff"); out.file = require("fs").statSync(fp).size;
     const bb = require("fs").readFileSync(fp); const f = ot.parse(bb.buffer.slice(bb.byteOffset, bb.byteOffset + bb.byteLength)); out.loaded = !!f; out.family = f && f.names && f.names.fontFamily && f.names.fontFamily.en;
   } catch (e) { out.error = String(e && e.stack || e).slice(0, 400); }
+  try { const t = textPathD("SKY ARISTOCRAT", 1069, 114, 54, 800, 1, "end"); out.tw = t.w; out.dlen = t.d.length; out.hasNaN = /NaN|Infinity/.test(t.d); const bad = t.d.search(/NaN|Infinity/); out.badAt = bad; out.sample = bad >= 0 ? t.d.slice(Math.max(0, bad - 60), bad + 40) : t.d.slice(0, 80);
+    const per = {}; for (const ch of "SKYARISTOCRAT") { if (per[ch] !== undefined) continue; per[ch] = /NaN|Infinity/.test(textPathD(ch, 0, 50, 54, 800, 1).d); } out.perChar = per; } catch (e) { out.dbgErr = String(e).slice(0, 200); }
   res.json(out);
 });
 // Sample pass for design checks: open https://<backend>/pkpass-demo?style=ticket (or style=boarding) in Safari on an iPhone.
