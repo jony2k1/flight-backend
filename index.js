@@ -2349,7 +2349,15 @@ async function whiteLogoPng(buf, size) {
   return sharp(out, { raw: { width: info.width, height: info.height, channels: 4 } }).png().toBuffer();
 }
 
-app.get("/pkpass-debug", (req, res) => { const f = passFont(700); res.json({ fontLoaded: !!f, error: _fontErr, dir: require("fs").existsSync(require("path").join(__dirname, "assets", "fonts")) ? require("fs").readdirSync(require("path").join(__dirname, "assets", "fonts")) : null }); });
+app.get("/pkpass-debug", (req, res) => {
+  const out = { node: process.version };
+  try {
+    const ot = require("opentype.js"); out.keys = Object.keys(ot).slice(0, 12); out.loadSync = typeof ot.loadSync;
+    const fp = require("path").join(__dirname, "assets", "fonts", "inter-700.woff"); out.file = require("fs").statSync(fp).size;
+    const f = ot.loadSync(fp); out.loaded = !!f; out.family = f && f.names && f.names.fontFamily && f.names.fontFamily.en;
+  } catch (e) { out.error = String(e && e.stack || e).slice(0, 400); }
+  res.json(out);
+});
 // Sample pass for design checks: open https://<backend>/pkpass-demo?style=ticket (or style=boarding) in Safari on an iPhone.
 // Fixed sample flight, no user data. Remove once the Wallet design is final.
 app.get("/pkpass-demo", async (req, res) => {
