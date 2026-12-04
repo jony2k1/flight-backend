@@ -2286,7 +2286,7 @@ function passHHMM(t) {
 const _fonts = {}; let _fontErr = "";
 function passFont(w) {
   if (_fonts[w]) return _fonts[w];
-  try { _fonts[w] = require("opentype.js").loadSync(require("path").join(__dirname, "assets", "fonts", `inter-${w}.woff`)); } catch (e) { console.warn("[pkpass] font", w, e?.message); _fontErr = String(e?.message || e).slice(0, 200); _fonts[w] = null; }
+  try { const buf = require("fs").readFileSync(require("path").join(__dirname, "assets", "fonts", `inter-${w}.woff`)); _fonts[w] = require("opentype.js").parse(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)); } catch (e) { console.warn("[pkpass] font", w, e?.message); _fontErr = String(e?.message || e).slice(0, 200); _fonts[w] = null; }
   return _fonts[w];
 }
 // returns { d, w } : SVG path data for the text and its advance width; anchor "start" | "end" | "middle"
@@ -2354,7 +2354,7 @@ app.get("/pkpass-debug", (req, res) => {
   try {
     const ot = require("opentype.js"); out.keys = Object.keys(ot).slice(0, 12); out.loadSync = typeof ot.loadSync;
     const fp = require("path").join(__dirname, "assets", "fonts", "inter-700.woff"); out.file = require("fs").statSync(fp).size;
-    const f = ot.loadSync(fp); out.loaded = !!f; out.family = f && f.names && f.names.fontFamily && f.names.fontFamily.en;
+    const bb = require("fs").readFileSync(fp); const f = ot.parse(bb.buffer.slice(bb.byteOffset, bb.byteOffset + bb.byteLength)); out.loaded = !!f; out.family = f && f.names && f.names.fontFamily && f.names.fontFamily.en;
   } catch (e) { out.error = String(e && e.stack || e).slice(0, 400); }
   res.json(out);
 });
