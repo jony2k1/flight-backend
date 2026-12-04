@@ -2292,10 +2292,20 @@ function passFont(w) {
 // returns { d, w } : SVG path data for the text and its advance width; anchor "start" | "end" | "middle"
 function textPathD(text, x, y, size, weight, spacing = 0, anchor = "start") {
   const f = passFont(weight); if (!f || !text) return { d: "", w: 0 };
-  const opts = { letterSpacing: spacing / size };
-  const w = f.getAdvanceWidth(text, size, opts);
+  // Laid out glyph by glyph WITHOUT kerning: the font's kerning lookup returned NaN for some letter pairs under Node 26
+  // (e.g. R+I), which cut the rest of the word off the picture.
+  const scale = size / f.unitsPerEm;
+  const glyphs = Array.from(String(text)).map((ch) => f.charToGlyph(ch));
+  const adv = glyphs.map((g) => (Number.isFinite(g.advanceWidth) ? g.advanceWidth : f.unitsPerEm * 0.6) * scale + spacing);
+  const w = adv.reduce((a, b) => a + b, 0) - spacing;
   const x0 = anchor === "end" ? x - w : anchor === "middle" ? x - w / 2 : x;
-  return { d: f.getPath(text, x0, y, size, opts).toPathData(1), w, x0 };
+  let cx = x0, d = "";
+  glyphs.forEach((g, i) => {
+    const gd = g.getPath(cx, y, size).toPathData(1);
+    if (!/NaN|Infinity/.test(gd)) d += gd;
+    cx += adv[i];
+  });
+  return { d, w, x0 };
 }
 const clip = (t, n) => { t = String(t || ""); return t.length > n ? t.slice(0, n - 1).trim() + "…" : t; };
 
@@ -2321,7 +2331,8 @@ function ticketTextSvg(W, H, o) {
     parts.push(`<line x1="${lx1}" y1="${ly}" x2="${mid - 44}" y2="${ly}" stroke="#fff" stroke-opacity="0.55" stroke-width="5" stroke-dasharray="3 14" stroke-linecap="round"/>`);
     parts.push(`<line x1="${mid + 44}" y1="${ly}" x2="${lx2}" y2="${ly}" stroke="#fff" stroke-opacity="0.55" stroke-width="5" stroke-dasharray="3 14" stroke-linecap="round"/>`);
     // plane (nose to the right), ~60px
-    parts.push(`<g transform="translate(${mid} ${ly}) scale(2.6) rotate(45) translate(-12 -12)"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21 4 19 4s-2 1-3.5 2.5L11 8 2.8 6.2l-.9.9 6.4 3.6-3.3 3.3L2 13l-1 1 3 2 2 3 1-1-.5-2.5 3.3-3.3 3.6 6.4.9-.9z" fill="#fff" fill-opacity="0.95"/></g>`);
+    // top-view airliner, nose to the right (drawn as plain shapes so it never depends on a font or icon set)
+    parts.push(`<g transform="translate(${mid} ${ly}) scale(0.78) translate(-50 -50)" fill="#fff" fill-opacity="0.96"><path d="M3 46 Q3 41 12 41.5 L84 43.5 Q99 45.5 99 50 Q99 54.5 84 56.5 L12 58.5 Q3 59 3 54 Z"/><path d="M62 43.5 L38 6 L27 6 L44 43.5 Z"/><path d="M62 56.5 L38 94 L27 94 L44 56.5 Z"/><path d="M19 43.5 L9 25 L2 25 L9 43.5 Z"/><path d="M19 56.5 L9 75 L2 75 L9 56.5 Z"/></g>`);
   }
   if (o.depTime) { const t = textPathD(o.depTime, M, timeY, 42, 500, 1); parts.push(fill(t.d, "#ffffff", 0.9)); }
   if (o.arrTime) { const t = textPathD(o.arrTime, W - M, timeY, 42, 500, 1, "end"); parts.push(fill(t.d, "#ffffff", 0.9)); }
