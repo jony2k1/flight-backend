@@ -2982,6 +2982,69 @@ app.post("/price-watches", async (req, res) => {
   } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
 });
 
+// ── CABIN GAMES: one weekly board per game (gtg, pm, sky), the last 4 weeks' winners, the all-time best week (rules: gameScores.js) ──────
+const gamesOff = (res) => res.json({ ok: false, reason: "not_configured" });
+const gameOf = (req) => String((req.query && req.query.game) || (req.body && req.body.game) || "gtg");
+app.post("/games/score", async (req, res) => {
+  try {
+    if (!firestoreAdmin.enabled()) return gamesOff(res);
+    const { idToken } = req.body || {};
+    if (!idToken) return res.status(400).json({ ok: false, reason: "bad_request" });
+    const r = await firestoreAdmin.submitScore(idToken, req.body, req.ip);
+    res.status(r.ok ? 200 : 400).json(r);
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+app.post("/games/nickname", async (req, res) => {
+  try {
+    if (!firestoreAdmin.enabled()) return gamesOff(res);
+    const { idToken, nickname } = req.body || {};
+    if (!idToken) return res.status(400).json({ ok: false, reason: "bad_request" });
+    const r = await firestoreAdmin.setNickname(idToken, nickname);
+    res.status(r.ok ? 200 : 400).json(r);
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+app.post("/games/leaderboard", async (req, res) => {   // POST so the player's token can mark their own row; GET gives the plain list
+  try { if (!firestoreAdmin.enabled()) return gamesOff(res); res.json(await firestoreAdmin.getLeaderboard((req.body || {}).idToken, gameOf(req), 50)); }
+  catch (e) { res.json({ ok: false, reason: "unavailable" }); }
+});
+app.get("/games/leaderboard", async (req, res) => {
+  try { if (!firestoreAdmin.enabled()) return gamesOff(res); res.set("Cache-Control", "public, max-age=30"); res.json(await firestoreAdmin.getLeaderboard(null, gameOf(req), 50)); }
+  catch (e) { res.json({ ok: false, reason: "unavailable" }); }
+});
+app.get("/games/hall", async (req, res) => {
+  try { if (!firestoreAdmin.enabled()) return gamesOff(res); res.set("Cache-Control", "public, max-age=120"); res.json(await firestoreAdmin.getHall(gameOf(req))); }
+  catch (e) { res.json({ ok: false, reason: "unavailable" }); }
+});
+app.post("/games/report", async (req, res) => {   // a player reports a name they find offensive; the owner hides it with /games/admin/hide
+  try {
+    if (!firestoreAdmin.enabled()) return gamesOff(res);
+    const { idToken, nickname } = req.body || {};
+    if (!idToken || !nickname) return res.status(400).json({ ok: false, reason: "bad_request" });
+    res.json(await firestoreAdmin.reportNickname(idToken, nickname));
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+app.post("/games/admin/block", async (req, res) => {   // add a word to the name blocklist; players already carrying it are renamed and hidden at once
+  try {
+    const key = process.env.GAMES_ADMIN_KEY, { adminKey, word } = req.body || {};
+    if (!key || adminKey !== key || !word) return res.status(403).json({ ok: false, reason: "forbidden" });
+    res.json(await firestoreAdmin.addBlockedWord(word));
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+app.post("/games/admin/reports", async (req, res) => {   // the names players reported, newest first
+  try {
+    const key = process.env.GAMES_ADMIN_KEY, { adminKey } = req.body || {};
+    if (!key || adminKey !== key) return res.status(403).json({ ok: false, reason: "forbidden" });
+    res.json(await firestoreAdmin.listReports());
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+app.post("/games/admin/hide", async (req, res) => {   // set GAMES_ADMIN_KEY on the server to switch this on
+  try {
+    const key = process.env.GAMES_ADMIN_KEY, { adminKey, nickname } = req.body || {};
+    if (!key || adminKey !== key || !nickname) return res.status(403).json({ ok: false, reason: "forbidden" });
+    res.json(await firestoreAdmin.hideByNickname(nickname));
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
+
 app.get("/flight-prices", async (req, res) => {
   const from = String(req.query.from || "").toUpperCase().slice(0, 3);
   const to = String(req.query.to || "").toUpperCase().slice(0, 3);
