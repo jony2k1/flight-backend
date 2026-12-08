@@ -165,7 +165,7 @@ async function ensureWeekFinalized(db, week) {
   const col = db.collection("gameWeeks").doc(week).collection("players"), top = {}, players = {};
   for (const g of GS.GAMES) {
     const q = await col.where(fieldOf(g), ">", 0).orderBy(fieldOf(g), "desc").limit(5).get();
-    top[g] = q.docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, total: d.data()[fieldOf(g)] }));
+    top[g] = q.docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, country: d.data().country || null, total: d.data()[fieldOf(g)] }));
     players[g] = q.empty ? 0 : (await col.where(fieldOf(g), ">", 0).count().get()).data().count;
   }
   if (!GS.GAMES.some((g) => top[g].length)) return;
@@ -180,46 +180,53 @@ async function submitScore(idToken, body, ip) {
     if (v.strike) { const strikes = (me.data.strikes || 0) + 1; await me.ref.set({ strikes, hidden: strikes >= 3 }, { merge: true }); console.log("[games] strike", uid, v.reason, strikes); }
     return { ok: false, reason: v.reason };
   }
-  const week = GS.weekKey(); let nickname = me.data.nickname;
+  const week = GS.weekKey(); let nickname = me.data.nickname, country = me.data.country || null;
+  const cWanted = GS.cleanCountry(body.country); if (cWanted && cWanted !== country) { country = cWanted; await me.ref.set({ country }, { merge: true }); }
   const wanted = body.nickname ? GS.cleanNickname(body.nickname, await getExtraBlocklist()) : null;
   if (wanted && wanted !== nickname && Date.now() - Date.parse(me.data.nickAt || 0) > 86400000) { nickname = wanted; await me.ref.set({ nickname, nickAt: new Date().toISOString() }, { merge: true }); }
-  if (me.data.hidden) return { ok: true, week, improved: false, total: 0, rank: 0, nickname };   // shadow ban: accepted, never shown
+  if (me.data.hidden) return { ok: true, week, improved: false, total: 0, rank: 0, nickname, country };   // shadow ban: accepted, never shown
   const ref = db.collection("gameWeeks").doc(week).collection("players").doc(uid);
   const r = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref), levels = snap.exists ? { ...(snap.data().levels || {}) } : {};
     const improved = v.points > (levels[v.key] || 0); if (improved) levels[v.key] = v.points;
-    const doc = { uid, nickname, levels, updatedAt: new Date().toISOString() }; for (const g of GS.GAMES) doc[fieldOf(g)] = GS.totalOf(levels, g);
+    const doc = { uid, nickname, country, levels, updatedAt: new Date().toISOString() }; for (const g of GS.GAMES) doc[fieldOf(g)] = GS.totalOf(levels, g);
     tx.set(ref, doc); return { improved, total: doc[fieldOf(v.game)] };
   });
-  if (r.total > (me.data["best_" + v.game] || 0)) await me.ref.set({ nickname, ["best_" + v.game]: r.total, ["bestWeek_" + v.game]: week }, { merge: true });
+  if (r.total > (me.data["best_" + v.game] || 0)) await me.ref.set({ nickname, country, ["best_" + v.game]: r.total, ["bestWeek_" + v.game]: week }, { merge: true });
   const ahead = (await db.collection("gameWeeks").doc(week).collection("players").where(fieldOf(v.game), ">", r.total).count().get()).data().count;
   ensureWeekFinalized(db, GS.prevWeekKey(week)).catch(() => {});
-  return { ok: true, game: v.game, week, improved: r.improved, total: r.total, rank: ahead + 1, nickname };
+  return { ok: true, game: v.game, week, improved: r.improved, total: r.total, rank: ahead + 1, nickname, country };
 }
-async function setNickname(idToken, nick) {
-  const uid = (await verifyIdToken(idToken)).uid, nickname = GS.cleanNickname(nick, await getExtraBlocklist());
-  if (!nickname) return { ok: false, reason: "bad_nickname" };
-  const db = getFirestore(getApp()), me = await playerDoc(db, uid);
-  if (nickname !== me.data.nickname && Date.now() - Date.parse(me.data.nickAt || 0) < 86400000) return { ok: false, reason: "once_a_day" };
-  await me.ref.set({ nickname, nickAt: new Date().toISOString() }, { merge: true });
-  await db.collection("gameWeeks").doc(GS.weekKey()).collection("players").doc(uid).set({ nickname }, { merge: true }).catch(() => {});
-  return { ok: true, nickname };
+async function setNickname(idToken, nick, countryIn) {   // the player's profile: nickname (once a day) and/or the flag shown beside it
+  const uid = (await verifyIdToken(idToken)).uid, db = getFirestore(getApp()), me = await playerDoc(db, uid), patch = {}, wk = {};
+  const country = GS.cleanCountry(countryIn); if (country && country !== me.data.country) { patch.country = country; wk.country = country; }
+  if (nick) {
+    const nickname = GS.cleanNickname(nick, await getExtraBlocklist());
+    if (!nickname) return { ok: false, reason: "bad_nickname" };
+    if (nickname !== me.data.nickname) {
+      if (Date.now() - Date.parse(me.data.nickAt || 0) < 86400000) return { ok: false, reason: "once_a_day" };
+      patch.nickname = nickname; patch.nickAt = new Date().toISOString(); wk.nickname = nickname;
+    }
+  }
+  if (Object.keys(patch).length) await me.ref.set(patch, { merge: true });
+  if (Object.keys(wk).length) await db.collection("gameWeeks").doc(GS.weekKey()).collection("players").doc(uid).set(wk, { merge: true }).catch(() => {});
+  return { ok: true, nickname: patch.nickname || me.data.nickname, country: patch.country || me.data.country || null };
 }
 async function getLeaderboard(idToken, game, limit = 50) {
   if (!GS.GAMES.includes(game)) return { ok: false, reason: "unknown_game" };
   const db = getFirestore(getApp()), week = GS.weekKey(), f = fieldOf(game); await ensureWeekFinalized(db, GS.prevWeekKey(week)).catch(() => {});
   const col = db.collection("gameWeeks").doc(week).collection("players"), top = await col.where(f, ">", 0).orderBy(f, "desc").limit(Math.min(100, limit)).get();
   let uid = null; if (idToken) { try { uid = (await verifyIdToken(idToken)).uid; } catch {} }
-  const players = top.docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, total: d.data()[f], you: d.id === uid }));
+  const players = top.docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, country: d.data().country || null, total: d.data()[f], you: d.id === uid }));
   let me = players.find((p) => p.you) || null;
-  if (uid && !me) { const m = await col.doc(uid).get(); if (m.exists && m.data()[f] > 0) { const ahead = (await col.where(f, ">", m.data()[f]).count().get()).data().count; me = { rank: ahead + 1, nickname: m.data().nickname, total: m.data()[f], you: true }; } }
+  if (uid && !me) { const m = await col.doc(uid).get(); if (m.exists && m.data()[f] > 0) { const ahead = (await col.where(f, ">", m.data()[f]).count().get()).data().count; me = { rank: ahead + 1, nickname: m.data().nickname, country: m.data().country || null, total: m.data()[f], you: true }; } }
   return { ok: true, game, name: GS.GAME_NAMES[game], week, endsAt: GS.weekEndsAt(week), players, me };
 }
 async function getHall(game) {
   if (!GS.GAMES.includes(game)) return { ok: false, reason: "unknown_game" };
   const db = getFirestore(getApp()), week = GS.weekKey(); await ensureWeekFinalized(db, GS.prevWeekKey(week)).catch(() => {});
   const weeks = (await db.collection("gameHall").orderBy("week", "desc").limit(4).get()).docs.map((d) => ({ week: d.data().week, players: (d.data().players || {})[game] || 0, top: (d.data().top || {})[game] || [] })).filter((w) => w.top.length);
-  const bf = "best_" + game, all = (await db.collection("gamePlayers").where(bf, ">", 0).orderBy(bf, "desc").limit(10).get()).docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, total: d.data()[bf], week: d.data()["bestWeek_" + game] }));
+  const bf = "best_" + game, all = (await db.collection("gamePlayers").where(bf, ">", 0).orderBy(bf, "desc").limit(10).get()).docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, country: d.data().country || null, total: d.data()[bf], week: d.data()["bestWeek_" + game] }));
   return { ok: true, game, name: GS.GAME_NAMES[game], weeks, allTime: all };
 }
 async function addBlockedWord(word) {   // the owner's switch: block a word from now on AND clean out the players who already carry it

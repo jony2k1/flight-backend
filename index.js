@@ -2997,9 +2997,9 @@ app.post("/games/score", async (req, res) => {
 app.post("/games/nickname", async (req, res) => {
   try {
     if (!firestoreAdmin.enabled()) return gamesOff(res);
-    const { idToken, nickname } = req.body || {};
-    if (!idToken) return res.status(400).json({ ok: false, reason: "bad_request" });
-    const r = await firestoreAdmin.setNickname(idToken, nickname);
+    const { idToken, nickname, country } = req.body || {};
+    if (!idToken || (!nickname && !country)) return res.status(400).json({ ok: false, reason: "bad_request" });
+    const r = await firestoreAdmin.setNickname(idToken, nickname, country);
     res.status(r.ok ? 200 : 400).json(r);
   } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
 });

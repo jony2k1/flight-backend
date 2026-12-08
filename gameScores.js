@@ -84,6 +84,7 @@ function cleanNickname(s, extra = []) {   // 3-14 characters: letters, up to 3 d
   if (RESERVED.test(normalise(n)) || isAbusive(n, extra) || isAbusive(String(s), extra)) return null;   // the raw text too: symbols such as @ are stripped from the clean one
   return n;
 }
+const cleanCountry = (c) => { const x = String(c || "").toUpperCase(); return /^[A-Z]{2}$/.test(x) && x !== "XX" ? x : null; };   // ISO 3166 two-letter code; only the flag is ever shown
 const defaultNickname = (uid) => "Captain-" + crypto.createHash("sha1").update(String(uid)).digest("hex").slice(0, 4).toUpperCase();
 
 const totalOf = (levels, game) => Object.entries(levels || {}).reduce((a, [k, v]) => a + (!game || k.startsWith(game + "-") ? Number(v) || 0 : 0), 0);
@@ -93,4 +94,4 @@ function limiter(map, id, max, now = Date.now()) { const arr = (map.get(id) || [
 const rateOk = (uid, now) => limiter(hits, uid, 60, now);
 const ipRateOk = (ip, now) => limiter(ipHits, String(ip || "?"), 200, now);
 
-module.exports = { GAMES, GAME_NAMES, CAPS, MIN_RUN_MS, PM_LEVELS, pmPoints, capFor, validateScore, weekKey, prevWeekKey, weekEndsAt, cleanNickname, isAbusive, defaultNickname, totalOf, rateOk, ipRateOk };
+module.exports = { cleanCountry, GAMES, GAME_NAMES, CAPS, MIN_RUN_MS, PM_LEVELS, pmPoints, capFor, validateScore, weekKey, prevWeekKey, weekEndsAt, cleanNickname, isAbusive, defaultNickname, totalOf, rateOk, ipRateOk };
