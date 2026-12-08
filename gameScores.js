@@ -76,10 +76,11 @@ function isAbusive(raw, extra = []) {   // extra: words the owner added at run t
   if (tokens.some((t) => SHORT_SET.has(t) || more.includes(t)) || SHORT_SET.has(flat) || more.includes(flat)) return true;   // whole words, also when spelled out with dots ("b.c.")
   return false;
 }
-function cleanNickname(s, extra = []) {
-  const n = String(s || "").replace(/[^\p{L}\p{N} _.-]/gu, "").replace(/\s+/g, " ").trim().slice(0, 16);
+function cleanNickname(s, extra = []) {   // 3-14 characters: letters, up to 3 digits, spaces and underscores; no symbols, no long runs of one character
+  const n = String(s || "").replace(/[^\p{L}\p{N} _]/gu, "").replace(/\s+/g, " ").trim().slice(0, 14);
   if (n.length < 3 || (n.match(/\p{L}/gu) || []).length < 2) return null;
-  if (/\d{5,}/.test(n) || /(www|http|\.com|\.in|\.net)/i.test(String(s))) return null;   // phone numbers, links
+  if ((n.match(/\p{N}/gu) || []).length > 3) return null;   // no phone numbers, no long numbers
+  if (/(.)\1{3,}/u.test(n) || /(www|http|\.com|\.in|\.net)/i.test(String(s))) return null;   // "aaaaaa", links
   if (RESERVED.test(normalise(n)) || isAbusive(n, extra) || isAbusive(String(s), extra)) return null;   // the raw text too: symbols such as @ are stripped from the clean one
   return n;
 }
