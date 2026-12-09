@@ -229,6 +229,12 @@ async function getHall(game) {
   const bf = "best_" + game, all = (await db.collection("gamePlayers").where(bf, ">", 0).orderBy(bf, "desc").limit(10).get()).docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, country: d.data().country || null, total: d.data()[bf], week: d.data()["bestWeek_" + game] }));
   return { ok: true, game, name: GS.GAME_NAMES[game], weeks, allTime: all };
 }
+async function deleteAuthUser(idToken) {   // Delete account (Android): the app's own Firebase session is JS-only, so the login is removed here with the verified token (no "sign in again" sheet)
+  const uid = (await verifyIdToken(idToken)).uid;
+  await getAuth(getApp()).deleteUser(uid);
+  return { ok: true };
+}
+
 async function deleteGameData(idToken) {   // Delete account: remove everything the games hold about this player
   const uid = (await verifyIdToken(idToken)).uid, db = getFirestore(getApp());
   const me = await db.collection("gamePlayers").doc(uid).get(), nick = me.exists ? me.data().nickname : null;
@@ -279,4 +285,4 @@ async function hideByNickname(nickname) {   // the owner's switch: hide a player
   return { ok: true, hidden: n };
 }
 
-module.exports = { submitScore, setNickname, deleteGameData, getLeaderboard, getHall, reportNickname, hideByNickname, addBlockedWord, listReports, enabled, addFlight, deleteFlight, cacheGet, cacheSet, histKey, upsertWatch, deleteWatch, listUserWatches, listActiveWatchKeys, appendPricePoint, getPriceHistory };
+module.exports = { submitScore, setNickname, deleteGameData, deleteAuthUser, getLeaderboard, getHall, reportNickname, hideByNickname, addBlockedWord, listReports, enabled, addFlight, deleteFlight, cacheGet, cacheSet, histKey, upsertWatch, deleteWatch, listUserWatches, listActiveWatchKeys, appendPricePoint, getPriceHistory };
