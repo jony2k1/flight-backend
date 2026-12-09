@@ -165,7 +165,7 @@ async function ensureWeekFinalized(db, week) {
   const col = db.collection("gameWeeks").doc(week).collection("players"), top = {}, players = {};
   for (const g of GS.GAMES) {
     const q = await col.where(fieldOf(g), ">", 0).orderBy(fieldOf(g), "desc").limit(5).get();
-    top[g] = q.docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, country: d.data().country || null, total: d.data()[fieldOf(g)] }));
+    top[g] = q.docs.map((d, i) => ({ rank: i + 1, uid: d.id, nickname: d.data().nickname, country: d.data().country || null, total: d.data()[fieldOf(g)] }));   // uid stays server-side (stripped in getHall) so Delete account can remove a past winner
     players[g] = q.empty ? 0 : (await col.where(fieldOf(g), ">", 0).count().get()).data().count;
   }
   if (!GS.GAMES.some((g) => top[g].length)) return;
@@ -225,10 +225,32 @@ async function getLeaderboard(idToken, game, limit = 50) {
 async function getHall(game) {
   if (!GS.GAMES.includes(game)) return { ok: false, reason: "unknown_game" };
   const db = getFirestore(getApp()), week = GS.weekKey(); await ensureWeekFinalized(db, GS.prevWeekKey(week)).catch(() => {});
-  const weeks = (await db.collection("gameHall").orderBy("week", "desc").limit(4).get()).docs.map((d) => ({ week: d.data().week, players: (d.data().players || {})[game] || 0, top: (d.data().top || {})[game] || [] })).filter((w) => w.top.length);
+  const weeks = (await db.collection("gameHall").orderBy("week", "desc").limit(4).get()).docs.map((d) => ({ week: d.data().week, players: (d.data().players || {})[game] || 0, top: ((d.data().top || {})[game] || []).map(({ uid, ...pub }) => pub) })).filter((w) => w.top.length);
   const bf = "best_" + game, all = (await db.collection("gamePlayers").where(bf, ">", 0).orderBy(bf, "desc").limit(10).get()).docs.map((d, i) => ({ rank: i + 1, nickname: d.data().nickname, country: d.data().country || null, total: d.data()[bf], week: d.data()["bestWeek_" + game] }));
   return { ok: true, game, name: GS.GAME_NAMES[game], weeks, allTime: all };
 }
+async function deleteGameData(idToken) {   // Delete account: remove everything the games hold about this player
+  const uid = (await verifyIdToken(idToken)).uid, db = getFirestore(getApp());
+  const me = await db.collection("gamePlayers").doc(uid).get(), nick = me.exists ? me.data().nickname : null;
+  let weeks = 0, halls = 0, reports = 0;
+  for (let wk = GS.weekKey(); wk >= "2026-11-23"; wk = GS.prevWeekKey(wk)) {   // the boards started in Dec 2026; one cheap delete per week
+    const ref = db.collection("gameWeeks").doc(wk).collection("players").doc(uid);
+    if ((await ref.get()).exists) { await ref.delete(); weeks++; }
+  }
+  const hall = await db.collection("gameHall").orderBy("week", "desc").limit(8).get();   // past winners list: drop this player's row, ranks close up
+  for (const d of hall.docs) {
+    const top = d.data().top || {}; let changed = false;
+    for (const g of Object.keys(top)) {
+      const keep = top[g].filter((e) => e.uid ? e.uid !== uid : !(nick && e.nickname === nick));   // old rows without a uid: match the name
+      if (keep.length !== top[g].length) { top[g] = keep.map((e, i) => ({ ...e, rank: i + 1 })); changed = true; halls++; }
+    }
+    if (changed) await d.ref.set({ top }, { merge: true });
+  }
+  const rep = await db.collection("gameReports").where("by", "==", uid).get(); for (const d of rep.docs) { await d.ref.delete(); reports++; }
+  if (me.exists) await me.ref.delete();
+  return { ok: true, weeks, halls, reports, profile: me.exists };
+}
+
 async function addBlockedWord(word) {   // the owner's switch: block a word from now on AND clean out the players who already carry it
   const w = String(word || "").trim().toLowerCase().slice(0, 30); if (w.length < 2) return { ok: false, reason: "bad_word" };
   const db = getFirestore(getApp()), ref = db.collection("gameConfig").doc("blocklist"), cur = (await ref.get()).data()?.words || [];
@@ -257,4 +279,4 @@ async function hideByNickname(nickname) {   // the owner's switch: hide a player
   return { ok: true, hidden: n };
 }
 
-module.exports = { submitScore, setNickname, getLeaderboard, getHall, reportNickname, hideByNickname, addBlockedWord, listReports, enabled, addFlight, deleteFlight, cacheGet, cacheSet, histKey, upsertWatch, deleteWatch, listUserWatches, listActiveWatchKeys, appendPricePoint, getPriceHistory };
+module.exports = { submitScore, setNickname, deleteGameData, getLeaderboard, getHall, reportNickname, hideByNickname, addBlockedWord, listReports, enabled, addFlight, deleteFlight, cacheGet, cacheSet, histKey, upsertWatch, deleteWatch, listUserWatches, listActiveWatchKeys, appendPricePoint, getPriceHistory };

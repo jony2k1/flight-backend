@@ -3003,6 +3003,14 @@ app.post("/games/nickname", async (req, res) => {
     res.status(r.ok ? 200 : 400).json(r);
   } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
 });
+app.post("/games/delete", async (req, res) => {   // Delete account: wipes the player's nickname, scores and past-winner rows
+  try {
+    if (!firestoreAdmin.enabled()) return gamesOff(res);
+    const { idToken } = req.body || {};
+    if (!idToken) return res.status(400).json({ ok: false, reason: "bad_request" });
+    res.json(await firestoreAdmin.deleteGameData(idToken));
+  } catch (e) { res.status(400).json({ ok: false, reason: e?.message || "failed" }); }
+});
 app.post("/games/leaderboard", async (req, res) => {   // POST so the player's token can mark their own row; GET gives the plain list
   try { if (!firestoreAdmin.enabled()) return gamesOff(res); res.json(await firestoreAdmin.getLeaderboard((req.body || {}).idToken, gameOf(req), 50)); }
   catch (e) { res.json({ ok: false, reason: "unavailable" }); }
