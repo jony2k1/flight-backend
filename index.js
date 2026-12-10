@@ -813,8 +813,11 @@ async function fetchAirLabsSchedule(fn, date) {
     if (!Array.isArray(arr) || arr.length === 0) return null;
     let f = arr[0];
     if (date) {
+      // A dated lookup must only answer with THAT day's departure. Falling back to arr[0] (the next flight AirLabs
+      // happens to list, e.g. today's 16:00) made tomorrow's 10:55 flight show today's times, gate and boarding.
       const m = arr.find(x => (x.dep_time || "").startsWith(date));
-      if (m) f = m;
+      if (!m) return null;
+      f = m;
     }
     const out = emptyResult(fn);
     out.flightNumber = f.flight_iata || fn;
@@ -1607,10 +1610,13 @@ app.get("/flight-info", async (req, res) => {
 
       // All sources failed. If we ever had a good answer for this flight, give that back (flagged stale)
       // rather than overwriting it with "not found".
+      // A dated answer is only reusable if its departure really is on that date (an older bug stored another day's flight under tomorrow's key).
+      const sameDay = (x) => !date || !x?.scheduledDep || String(x.scheduledDep).startsWith(date);
       const prev = flightCache[cacheKey]?.data;
-      if (prev && prev.found !== false) { usage.staleServed++; return res.json({ ...prev, _stale: true }); }
+      if (prev && prev.found !== false && sameDay(prev)) { usage.staleServed++; return res.json({ ...prev, _stale: true }); }
       // Nothing live and nothing in memory: fall back to the last answer we ever stored (a week for a dated flight, a day if no date)
-      const kept = await persistedFlight(cacheKey, date ? 7 * 86400000 : 86400000);
+      let kept = await persistedFlight(cacheKey, date ? 7 * 86400000 : 86400000);
+      if (kept && !sameDay(kept)) kept = null;
       if (kept) { usage.persistedServed++; try { inferStatus(kept); } catch {} return res.json(kept); }   // re-derive Arrived/En Route from the clock
       usage.notFound++; noteNotFound(fn, date, "no_data");
       // remembered for a while (see negMin above) so repeated searches don't spend units again
