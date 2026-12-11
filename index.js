@@ -791,6 +791,13 @@ function emptyResult(fn) {
   };
 }
 
+// AirLabs "*_utc" fields are "YYYY-MM-DD HH:MM" in UTC with no zone marker. The app parses a marker-less string as the PHONE's local time, so on a
+// UTC+3 phone a 10:55 departure (07:55 UTC) read as 07:55 local, i.e. already departed, and the arrival as already landed. Give them an explicit Z.
+function asUtcIso(s) {
+  const v = String(s || "");
+  return /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(v) ? v.replace(" ", "T") + (v.length <= 16 ? ":00" : "") + "Z" : v;
+}
+
 // AirLabs SCHEDULES endpoint — has terminal/gate/baggage on paid tiers
 async function fetchAirLabsSchedule(fn, date) {
   const key = process.env.AIRLABS_API_KEY;
@@ -841,9 +848,9 @@ async function fetchAirLabsSchedule(fn, date) {
     out.aircraft = f.aircraft_icao || "";
     out.flightTime = minsToHHMM(f.duration);
     out.scheduledDep = f.dep_time || "";
-    out.scheduledDepUtc = f.dep_time_utc || f.dep_time || "";
+    out.scheduledDepUtc = f.dep_time_utc ? asUtcIso(f.dep_time_utc) : "";
     out.scheduledArr = f.arr_time || "";
-    out.scheduledArrUtc = f.arr_time_utc || f.arr_time || "";
+    out.scheduledArrUtc = f.arr_time_utc ? asUtcIso(f.arr_time_utc) : "";
     out.revisedDep = f.dep_estimated || "";
     out.revisedArr = f.arr_estimated || "";
     out.actualDep = f.dep_actual || "";
