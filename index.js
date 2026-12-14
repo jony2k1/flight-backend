@@ -2188,6 +2188,75 @@ Rules:
   }
 });
 
+// ── SCAN v2: reads what is PRINTED, instead of inferring ─────────────────────────────────────────────
+// Same contract as /scan-boarding-pass (so the app can fall back to it), but: today's date is given (so "Fri 11 Dec"
+// with no year or a cut-off month resolves), the airports are copied EXACTLY as printed (fromText/toText) instead of
+// being guessed (a real screenshot printed "RAE · Arar International Airport" and v1 answered RUH/Riyadh), a leg with no
+// date of its own inherits the itinerary's departure date, and there is room for 8 legs (v1 stopped at 600 tokens).
+app.post("/scan-boarding-pass-v2", async (req, res) => {
+  try {
+    const { image, mediaType } = req.body || {};
+    if (!image) return res.status(400).json({ error: "No image provided" });
+    if (!process.env.ANTHROPIC_KEY) return res.status(500).json({ error: "ANTHROPIC_KEY not set on server" });
+    const mt = mediaType && /^image\/(jpeg|png|gif|webp)$/.test(mediaType) ? mediaType : "image/jpeg";
+    const today = new Date().toISOString().slice(0, 10);
+    const dow = new Date().toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+    const prompt = `You are reading a photo, screenshot or document that shows one or more flights: a boarding pass, an e-ticket,
+a booking confirmation email, an airline app or website screen, or anything with real flight segments. Today is ${today} (${dow}).
+Extract EVERY flight leg that was actually booked for this passenger and return ONLY a JSON object, no markdown.
+
+{
+  "flights": [
+    {
+      "fromText": "the departure airport EXACTLY as printed: the 3-letter code and/or the airport name, copied letter by letter (e.g. 'RAE', 'Arar International Airport', 'RAE Arar')",
+      "toText": "the arrival airport EXACTLY as printed, same rule",
+      "from": "3-letter IATA code of the departure airport. If a 3-letter code is printed for it, copy that code exactly. If only a name is printed, give the IATA code of THAT named airport",
+      "fromCity": "city of the departure airport",
+      "to": "3-letter IATA code of the arrival airport, same rule",
+      "toCity": "city of the arrival airport",
+      "airline": "airline name",
+      "flightNumber": "flight number with airline code, no spaces (e.g. SV1233, EK203)",
+      "date": "YYYY-MM-DD departure date of THIS leg (see the date rules)",
+      "departure": "HH:MM 24-hour local departure time",
+      "arrival": "HH:MM 24-hour local arrival time",
+      "boarding": "HH:MM boarding time if printed",
+      "seat": "seat number if printed",
+      "gate": "gate if printed",
+      "terminal": "departure terminal if printed",
+      "class": "cabin class if printed (Economy, Business, First, Premium Economy)",
+      "pnr": "booking reference if printed",
+      "passenger": "passenger name if clearly readable"
+    }
+  ]
+}
+
+Rules:
+- AIRPORTS: never replace a printed code with a different one and never swap a printed airport for a bigger or nearby one. Examples of different airports: RAE is Arar, RAH is Rafha, RUH is Riyadh, JED is Jeddah. If the image prints an airport name, the code you give must be that airport's own code.
+- DATES: a leg uses its own printed date. If the year is missing, use the nearest date on or after today. If only a weekday and a day number are readable (e.g. "Fri 11", month cut off), pick the next date from today that matches that weekday and day number. If a leg prints no date but the itinerary shows a departure date (for example "Departing Fri 11 Dec" in a header), the first leg gets that date. A later leg keeps the same date, or +1 day each time its departure time is earlier than the previous leg's arrival time (or a "+1" / next-day marker is printed). Only use null for the date when nothing on the image allows this.
+- One entry per distinct booked leg; an outbound and a return are 2 entries, a connection is 2+ entries. Do not repeat a leg and do not merge legs.
+- Ignore navigation bars, buttons, ads, fare rules, seat maps, other passengers, and flights that are only offered or compared in a search list.
+- Up to 8 legs, in document order. Use null for any field that is not clearly visible.
+- If there is no flight information at all, return {"error":"not_a_boarding_pass"}.
+- Return ONLY the JSON object.`;
+    const response = await axios.post(
+      "https://api.anthropic.com/v1/messages",
+      {
+        model: process.env.SCAN_MODEL || "claude-haiku-4-5-20251001",
+        max_tokens: 2400,
+        messages: [{ role: "user", content: [
+          { type: "image", source: { type: "base64", media_type: mt, data: image } },
+          { type: "text", text: prompt },
+        ] }],
+      },
+      { headers: { "Content-Type": "application/json", "x-api-key": process.env.ANTHROPIC_KEY, "anthropic-version": "2023-06-01" }, timeout: 60000 }
+    );
+    res.json(response.data);
+  } catch (error) {
+    console.error("scan-boarding-pass-v2 error:", error.response?.data || error.message);
+    res.status(500).json({ error: error.response?.data?.error?.message || error.message });
+  }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // APPLE WALLET — generate a signed .pkpass for a flight
 // Env vars required (set on Render):
