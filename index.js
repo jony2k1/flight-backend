@@ -855,6 +855,11 @@ async function fetchAirLabsSchedule(fn, date) {
     out.revisedArr = f.arr_estimated || "";
     out.actualDep = f.dep_actual || "";
     out.actualArr = f.arr_actual || "";
+    // Delayed / already-departed times need the same explicit-UTC form, or a phone in another time zone reads the local string as its own.
+    out.revisedDepUtc = f.dep_estimated_utc ? asUtcIso(f.dep_estimated_utc) : "";
+    out.revisedArrUtc = f.arr_estimated_utc ? asUtcIso(f.arr_estimated_utc) : "";
+    out.actualDepUtc = f.dep_actual_utc ? asUtcIso(f.dep_actual_utc) : "";
+    out.actualArrUtc = f.arr_actual_utc ? asUtcIso(f.arr_actual_utc) : "";
     out.status = f.status || "";
     out.delayMinutes = f.delayed || 0;
     out._source = "airlabs-schedule";
