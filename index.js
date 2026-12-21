@@ -962,6 +962,42 @@ async function fetchAviationStack(fn, date) {
   }
 }
 
+
+// ── ENRICHMENT: real departure / arrival times for a flight AeroDataBox lists with none ───
+// Air India Express IX1097 / IX1069 (21 Dec): Google said "arrived late" (15 and 25 min), AeroDataBox had the legs but no actual or revised times,
+// so we showed scheduled times and 0 delay. Once a flight should have landed and no actual arrival is known, ask AirLabs and AviationStack
+// (dated, so another day's flight is never merged: the scheduled departure must agree within 45 min) and copy only the real times over.
+async function enrichActualTimes(result, fn, date) {
+  try {
+    if (!result || result.found === false || result.actualArrUtc || result.actualArr) return result;
+    const st = (s) => { const t = Date.parse(String(s || "").replace(" ", "T")); return Number.isFinite(t) ? t : null; };
+    const arrRef = st(result.revisedArrUtc) || st(result.scheduledArrUtc), depSched = st(result.scheduledDepUtc);
+    if (!arrRef || !depSched) return result;
+    const since = Date.now() - arrRef;
+    if (since < 20 * 60000 || since > 36 * 3600000) return result;          // only a flight that should have landed, and not an old one
+    if (/cancel|divert/i.test(result.status || "")) return result;
+    const d = date || String(result.scheduledDep || "").slice(0, 10) || new Date(depSched).toISOString().slice(0, 10);
+    result._actualTried = true;                                              // one try per flight: a cached answer is not re-fetched for this again
+    const [al, av] = await Promise.all([fetchAirLabsSchedule(fn, d).catch(() => null), fetchAviationStack(fn, d).catch(() => null)]);
+    for (const src of [al, av]) {
+      if (!src) continue;
+      const sd = st(src.scheduledDepUtc);
+      if (sd && Math.abs(sd - depSched) > 45 * 60000) continue;               // a different day's flight: never merge
+      const gotArr = src.actualArrUtc || "";
+      const gotDep = src.actualDepUtc || "";
+      if (!gotArr && !gotDep && !src.revisedArrUtc) continue;
+      if (gotDep && !result.actualDepUtc) result.actualDepUtc = gotDep;
+      if (gotArr && !result.actualArrUtc) result.actualArrUtc = gotArr;
+      if (src.revisedArrUtc && (!result.revisedArrUtc || result.revisedArrUtc === result.scheduledArrUtc)) result.revisedArrUtc = src.revisedArrUtc;
+      const arrT = st(result.actualArrUtc) || st(result.revisedArrUtc), schedArr = st(result.scheduledArrUtc);
+      if (arrT && schedArr && arrT - schedArr > 5 * 60000) result.delayMinutes = Math.max(Number(result.delayMinutes) || 0, Math.round((arrT - schedArr) / 60000));
+      result._actualFrom = src._source || "fallback";
+      if (result.actualArrUtc) break;
+    }
+  } catch (e) { console.log("enrichActualTimes error:", e.message); }
+  return result;
+}
+
 // ── ENRICHMENT: fill missing distance/duration from AeroDataBox ───
 async function enrichDistance(result) {
   if (!result || !result.from || !result.to) return result;
@@ -1491,7 +1527,7 @@ app.get("/flight-info", async (req, res) => {
       // "Arrived is final" only for a dated lookup. A date-less key (v3-QR1238) is "the current flight": yesterday's landed leg must not be
       // served as today's answer forever, so it counts as final for just 6 h after its arrival.
       const arrAtMs = Date.parse(String(cached.scheduledArrUtc || "").replace(" ", "T"));
-      const arrivedFinal = cached.status === "Arrived" && !cached._arrivalInferred && (date || !Number.isFinite(arrAtMs) || Date.now() - arrAtMs < 6 * 3600000);
+      const arrivedFinal = cached.status === "Arrived" && !cached._arrivalInferred && !(cached._noActualTimes && !cached._actualTried) && (date || !Number.isFinite(arrAtMs) || Date.now() - arrAtMs < 6 * 3600000);
       const staleArrived = cached.status === "Arrived" && !date && Number.isFinite(arrAtMs) && Date.now() - arrAtMs >= 6 * 3600000;   // yesterday's landed leg is never "fresh" for a date-less lookup
       if (arrivedFinal || (fresh && !staleArrived)) {
         usage.cacheHit++;
@@ -1761,6 +1797,8 @@ result.fromCity = HUB_CITIES[hub] || hub;
     fillTimeFallback(result);
     // Enrich with live position from OpenSky (FREE)
     await enrichLivePosition(result);
+    // A landed (or should-have-landed) flight with no real times: ask the other sources for them
+    await enrichActualTimes(result, fn, date);
     // Apply status inference to fix "Unknown"/"Scheduled" when flight has actually landed
     inferStatus(result);
 
