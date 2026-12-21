@@ -1226,9 +1226,14 @@ function inferStatus(result) {
 
   // Don't override clear final states
   if (lower.includes("cancelled") || lower.includes("diverted") || lower.includes("landed") || lower.includes("arrived")) {
+    // A source can say "Arrived" with no real arrival time at all (Air India Express IX1097 / IX1069 on 21 Dec: Google said "arrived late",
+    // we showed Arrived with 0 delay and only the scheduled times). Flag it so the app can say "time not confirmed" instead of implying on time.
+    if (/landed|arrived/.test(lower) && !(result.actualArr || result.actualArrUtc)) result._noActualTimes = true;
     return result;
   }
-  const arrIso = result.actualArr || result.actualArrUtc || result.scheduledArrUtc || result.scheduledArr;
+  // Revised (estimated) arrival counts before the scheduled one: a flight whose revised arrival is still ahead has not landed, even when
+  // its scheduled arrival passed long ago (this used to read scheduled only, so a delayed flight turned "Arrived" 30 min after its schedule).
+  const arrIso = result.actualArr || result.actualArrUtc || result.revisedArrUtc || result.revisedArr || result.scheduledArrUtc || result.scheduledArr;
   const depIso = result.actualDep || result.actualDepUtc || result.scheduledDepUtc || result.scheduledDep;
   if (!arrIso) return result;
   try {
@@ -1237,9 +1242,13 @@ function inferStatus(result) {
     const now = Date.now();
     const minsAfterArr = (now - arrMs) / 60000;
 
-    // Already landed >30 min ago → mark Arrived (frontend maps to "Landed")
-    if (minsAfterArr > 30) {
+    // Already landed >30 min ago → mark Arrived (frontend maps to "Landed").
+    // With NO confirmed time from any source (no actual departure or arrival), the clock alone is a weak guess for a delayed flight:
+    // wait 2 h after the (revised) arrival, and mark the answer as inferred so it is never treated as final.
+    const confirmed = !!(result.actualArr || result.actualArrUtc || result.actualDep || result.actualDepUtc);
+    if (minsAfterArr > (confirmed ? 30 : 120)) {
       result.status = "Arrived";
+      if (!(result.actualArr || result.actualArrUtc)) { result._noActualTimes = true; if (!confirmed) result._arrivalInferred = true; }
       return result;
     }
     // Currently airborne (departed but not yet arrived) → "Active"
@@ -1482,7 +1491,7 @@ app.get("/flight-info", async (req, res) => {
       // "Arrived is final" only for a dated lookup. A date-less key (v3-QR1238) is "the current flight": yesterday's landed leg must not be
       // served as today's answer forever, so it counts as final for just 6 h after its arrival.
       const arrAtMs = Date.parse(String(cached.scheduledArrUtc || "").replace(" ", "T"));
-      const arrivedFinal = cached.status === "Arrived" && (date || !Number.isFinite(arrAtMs) || Date.now() - arrAtMs < 6 * 3600000);
+      const arrivedFinal = cached.status === "Arrived" && !cached._arrivalInferred && (date || !Number.isFinite(arrAtMs) || Date.now() - arrAtMs < 6 * 3600000);
       const staleArrived = cached.status === "Arrived" && !date && Number.isFinite(arrAtMs) && Date.now() - arrAtMs >= 6 * 3600000;   // yesterday's landed leg is never "fresh" for a date-less lookup
       if (arrivedFinal || (fresh && !staleArrived)) {
         usage.cacheHit++;
