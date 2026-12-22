@@ -79,6 +79,7 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       const d = await firestoreAdmin.cacheGet("track:" + w.key);
       if (!d?.json) return;
       const s = JSON.parse(d.json);
+      if (s.v !== 2) return;   // saved by an older version (before the far-sighting rule): its take-off time may be wrong
       for (const k of ["takeoffAt", "takeoffQ", "takeoffSrc", "landedAt", "landedQ", "lastAirAt", "lastAir", "lastGroundAt", "done", "airborneSeen"]) if (s[k] != null && w[k] == null) w[k] = s[k];
       w.calls = Math.max(w.calls, s.calls || 0);
     } catch {}
@@ -87,7 +88,7 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
     try {
       if (!firestoreAdmin?.enabled?.()) return;
       const { takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls, airborneSeen } = w;
-      firestoreAdmin.cacheSet("track:" + w.key, { takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls, airborneSeen }).catch(() => {});
+      firestoreAdmin.cacheSet("track:" + w.key, { v: 2, takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls, airborneSeen }).catch(() => {});
     } catch {}
   }
 
