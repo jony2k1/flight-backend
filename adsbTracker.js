@@ -19,6 +19,7 @@ const TAXI_IN = 6 * MIN;                                // runway time → gate 
 const BIG_AIRPORTS = new Set(["BOM", "DEL", "BLR", "HYD", "MAA", "CCU", "AMD", "DXB", "DOH", "LHR", "JFK", "SIN", "BKK", "RUH", "JED"]);
 const taxiOut = (iata) => (BIG_AIRPORTS.has(String(iata || "").toUpperCase()) ? 22 : 12) * MIN;   // IX1280 BOM 22 Dec: gate to wheels-up was 31 min
 const MAX_CALLS = 70, MAX_WATCHES = 60;
+const FAR_KM = 400;   // farther than this from the departure airport at the first sighting: no take-off time is estimated
 
 function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
   const watches = new Map();
@@ -78,15 +79,15 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       const d = await firestoreAdmin.cacheGet("track:" + w.key);
       if (!d?.json) return;
       const s = JSON.parse(d.json);
-      for (const k of ["takeoffAt", "takeoffQ", "takeoffSrc", "landedAt", "landedQ", "lastAirAt", "lastAir", "lastGroundAt", "done"]) if (s[k] != null && w[k] == null) w[k] = s[k];
+      for (const k of ["takeoffAt", "takeoffQ", "takeoffSrc", "landedAt", "landedQ", "lastAirAt", "lastAir", "lastGroundAt", "done", "airborneSeen"]) if (s[k] != null && w[k] == null) w[k] = s[k];
       w.calls = Math.max(w.calls, s.calls || 0);
     } catch {}
   }
   function save(w) {
     try {
       if (!firestoreAdmin?.enabled?.()) return;
-      const { takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls } = w;
-      firestoreAdmin.cacheSet("track:" + w.key, { takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls }).catch(() => {});
+      const { takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls, airborneSeen } = w;
+      firestoreAdmin.cacheSet("track:" + w.key, { takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls, airborneSeen }).catch(() => {});
     } catch {}
   }
 
@@ -111,7 +112,11 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       const airborne = !onGround && kph >= 180;
       if (airborne) {
         w.lastAirAt = posT; w.lastAir = { dDep, dArr, alt, gs: gsKt };
-        if (!w.takeoffAt) {
+        w.airborneSeen = true;
+        if (!w.takeoffAt && dDep != null && dDep > FAR_KM) {
+          // First seen far from the departure airport (a long flight opened late, SIN-MAA 22 Dec: 2,900 km out): the take-off time cannot be estimated
+          // from the distance (it came out 2 h late). The flight is known to be airborne and its ETA from the fix is still good; no take-off time is claimed.
+        } else if (!w.takeoffAt) {
           // time since lift-off ≈ distance flown / average speed (slower while climbing)
           // far from the departure airport (first seen late): average block speed ~650 km/h; the plane may be slowing for descent, so never use its current speed
           const spent = dDep == null ? 5 * MIN : dDep < 40 ? (dDep / 300) * 3600000 : dDep < 150 ? (dDep / Math.max(300, kph * 0.8)) * 3600000 : (dDep / 650) * 3600000;
@@ -123,11 +128,11 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
         }
       } else if (onGround) {
         if (!w.takeoffAt && dDep != null && dDep < 20) w.lastGroundAt = posT;
-        if (w.takeoffAt && !w.landedAt && dArr != null && dArr < 15 && posT > w.takeoffAt + 15 * MIN) {
+        if ((w.takeoffAt || w.airborneSeen) && !w.landedAt && dArr != null && dArr < 15 && (!w.takeoffAt || posT > w.takeoffAt + 15 * MIN)) {
           w.landedAt = posT - 90000; w.landedQ = "good"; w.done = true; stats.landings++; save(w);
         }
       }
-    } else if (w.takeoffAt && !w.landedAt && w.lastAir && w.lastAirAt) {
+    } else if ((w.takeoffAt || w.airborneSeen) && !w.landedAt && w.lastAir && w.lastAirAt) {
       // the aircraft was flying and is gone: low and close to the destination = landed (the receiver loses it on the ground)
       const since = now - w.lastAirAt;
       if (since >= 6 * MIN && w.lastAir.dArr != null && w.lastAir.dArr < 90 && w.lastAir.alt < 15000) {
@@ -156,7 +161,7 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
 
   function interval(w, now) {
     let base;
-    if (!w.takeoffAt) base = now < w.sd + 90 * MIN ? 5 * MIN : 10 * MIN;
+    if (!w.takeoffAt && !w.airborneSeen) base = now < w.sd + 90 * MIN ? 5 * MIN : 10 * MIN;
     else {
       const arrEst = etaOf(w, now) || (w.revArr && w.revArr > w.sa ? w.revArr : w.sa);
       base = arrEst - now > 45 * MIN ? 12 * MIN : 3 * MIN;
@@ -169,12 +174,13 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
   // Estimated gate arrival of a flight that is in the air: from the last aircraft fix (distance left / effective speed) while it is fresh,
   // else from take-off + flight time. The departure delay is NOT carried over: crews make up time (IX1280: 67 min late off the runway, 27 min late at the gate).
   function etaOf(w, now) {
-    if (!w.takeoffAt) return null;
+    if (!w.takeoffAt && !w.airborneSeen) return null;
     if (w.lastAirAt && w.lastAir && w.lastAir.dArr != null && now - w.lastAirAt < 20 * MIN) {
       const kph = (w.lastAir.gs || 0) * 1.852;
       const eff = Math.max(350, Math.min(720, kph * 0.8));
       return w.lastAirAt + (w.lastAir.dArr / eff) * 3600000 + TAXI_IN;
     }
+    if (!w.takeoffAt) return null;
     const block = w.flightMs || Math.max(40 * MIN, (w.sa - w.sd) - 30 * MIN);
     return w.takeoffAt + block + TAXI_IN;
   }
@@ -211,7 +217,7 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
     try {
       if (!body || body.found === false) return body;
       const key = keyOf(body), w = key && watches.get(key);
-      if (!w || (!w.takeoffAt && !w.landedAt)) return body;
+      if (!w || (!w.takeoffAt && !w.landedAt && !w.airborneSeen)) return body;
       const sd = ms(body.scheduledDepUtc), sa = ms(body.scheduledArrUtc);
       if (!sd || !sa) return body;
       if (/cancel|divert/i.test(body.status || "")) return body;
@@ -230,9 +236,9 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       }
       const now = Date.now();
       if (w.landedAt) out.status = "Arrived";
-      else if (w.takeoffAt && w.lastAirAt && now - w.lastAirAt < 25 * MIN) out.status = "Active";
+      else if ((w.takeoffAt || w.airborneSeen) && w.lastAirAt && now - w.lastAirAt < 25 * MIN) out.status = "Active";
       if (w.landedAt) { delete out._noActualTimes; delete out._arrivalInferred; }
-      else if (w.takeoffAt) delete out._arrivalInferred;
+      else if (w.takeoffAt || w.airborneSeen) delete out._arrivalInferred;
       out._actualFrom = "adsb.lol";
       out._adsb = { takeoff: w.takeoffAt ? new Date(w.takeoffAt).toISOString() : null, takeoffQ: w.takeoffQ || null, landed: w.landedAt ? new Date(w.landedAt).toISOString() : null, landedQ: w.landedQ || null, depDelayMin: depDelay, arrDelayMin: arrDelay, eta: eta ? new Date(eta).toISOString() : null };
       return out;
