@@ -15,7 +15,9 @@ function km(a, b) {
 }
 const ms = (s) => { const t = Date.parse(String(s || "").replace(" ", "T")); return Number.isFinite(t) ? t : null; };
 const MIN = 60000;
-const TAXI_OUT = 12 * MIN, TAXI_IN = 6 * MIN;          // runway time → gate time, to compare with the airline's gate-based schedule
+const TAXI_IN = 6 * MIN;                                // runway time → gate time, to compare with the airline's gate-based schedule
+const BIG_AIRPORTS = new Set(["BOM", "DEL", "BLR", "HYD", "MAA", "CCU", "AMD", "DXB", "DOH", "LHR", "JFK", "SIN", "BKK", "RUH", "JED"]);
+const taxiOut = (iata) => (BIG_AIRPORTS.has(String(iata || "").toUpperCase()) ? 22 : 12) * MIN;   // IX1280 BOM 22 Dec: gate to wheels-up was 31 min
 const MAX_CALLS = 70, MAX_WATCHES = 60;
 
 function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
@@ -57,7 +59,8 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
         restore(w);
       }
       w.lastReq = now;
-      w.sd = sd; w.sa = sa; w.revArr = ms(body.revisedArrUtc) || null;
+      w.sd = sd; w.sa = sa; w.revArr = ms(body.revisedArrUtc) || null; w.from = body.from || w.from || "";
+      const ft = String(body.flightTime || "").split(":"); w.flightMs = ft.length >= 2 && Number.isFinite(+ft[0]) && Number.isFinite(+ft[1]) ? (+ft[0] * 60 + +ft[1]) * MIN : null;
       const icao = body.airlineIcao, num = String(body.flightNumber || "").replace(/^[A-Z0-9]{2}\s*/i, "").replace(/\s/g, "");
       w.cs = (body.callSign || (icao && num ? icao + num : "")).toUpperCase().replace(/\s/g, "");
       w.reg = body.aircraftReg || w.reg || ""; w.hex = body.aircraftIcao24 || w.hex || "";
@@ -110,8 +113,9 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
         w.lastAirAt = posT; w.lastAir = { dDep, dArr, alt, gs: gsKt };
         if (!w.takeoffAt) {
           // time since lift-off ≈ distance flown / average speed (slower while climbing)
-          const spent = dDep == null ? 5 * MIN : dDep < 40 ? (dDep / 300) * 3600000 : (dDep / Math.max(300, kph * 0.8)) * 3600000;
-          let est = posT - Math.min(spent, 40 * MIN);
+          // far from the departure airport (first seen late): average block speed ~650 km/h; the plane may be slowing for descent, so never use its current speed
+          const spent = dDep == null ? 5 * MIN : dDep < 40 ? (dDep / 300) * 3600000 : dDep < 150 ? (dDep / Math.max(300, kph * 0.8)) * 3600000 : (dDep / 650) * 3600000;
+          let est = posT - Math.min(spent, 90 * MIN);
           if (w.lastGroundAt && posT - w.lastGroundAt < 25 * MIN) est = Math.max(est, w.lastGroundAt);
           est = Math.max(est, w.sd - 60 * MIN);
           w.takeoffAt = Math.min(est, posT); w.takeoffSrc = "adsb"; w.takeoffQ = dDep != null && dDep < 80 ? "good" : "approx";
@@ -151,18 +155,37 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
   }
 
   function interval(w, now) {
-    if (!w.takeoffAt) return now < w.sd + 3 * 3600000 ? 4 * MIN : 8 * MIN;
-    const depDelay = Math.max(0, w.takeoffAt - TAXI_OUT - w.sd);
-    const arrEst = (w.revArr && w.revArr > w.sa ? w.revArr : w.sa + depDelay);
-    return arrEst - now > 45 * MIN ? 12 * MIN : 3 * MIN;
+    let base;
+    if (!w.takeoffAt) base = now < w.sd + 90 * MIN ? 5 * MIN : 10 * MIN;
+    else {
+      const arrEst = etaOf(w, now) || (w.revArr && w.revArr > w.sa ? w.revArr : w.sa);
+      base = arrEst - now > 45 * MIN ? 12 * MIN : 3 * MIN;
+    }
+    // the aircraft keeps not showing up (receiver gap or no ADS-B): ask less often instead of burning the day's calls
+    if ((w.missRun || 0) >= 6) base = Math.min(20 * MIN, base * 3);
+    return base;
+  }
+
+  // Estimated gate arrival of a flight that is in the air: from the last aircraft fix (distance left / effective speed) while it is fresh,
+  // else from take-off + flight time. The departure delay is NOT carried over: crews make up time (IX1280: 67 min late off the runway, 27 min late at the gate).
+  function etaOf(w, now) {
+    if (!w.takeoffAt) return null;
+    if (w.lastAirAt && w.lastAir && w.lastAir.dArr != null && now - w.lastAirAt < 20 * MIN) {
+      const kph = (w.lastAir.gs || 0) * 1.852;
+      const eff = Math.max(350, Math.min(720, kph * 0.8));
+      return w.lastAirAt + (w.lastAir.dArr / eff) * 3600000 + TAXI_IN;
+    }
+    const block = w.flightMs || Math.max(40 * MIN, (w.sa - w.sd) - 30 * MIN);
+    return w.takeoffAt + block + TAXI_IN;
   }
 
   function due(w, now) {
     if (w.done || w.landedAt) return false;
     if (!w.cs && !w.hex) return false;
     if (w.calls >= MAX_CALLS) return false;
-    if (now - (w.lastReq || 0) > 8 * 3600000) return false;                          // nobody is looking any more
-    if (now < w.sd - 40 * MIN) return false;
+    if (now - (w.lastReq || 0) > 3 * 3600000) return false;                          // nobody is looking any more
+    if (dayCount.n > dailyCap() * 0.7 && now - (w.lastReq || 0) > 40 * MIN) return false;   // budget running low: only flights someone looked at recently
+    if (now < w.sd - 15 * MIN) return false;
     if (now > Math.max(w.sa, w.revArr || 0) + 4 * 3600000) { w.done = true; return false; }
     return now - w.lastPoll >= interval(w, now);
   }
@@ -177,7 +200,7 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       w.lastPoll = now;
       const a = await fetchAircraft(w);
       if (a === undefined) continue;
-      if (a) stats.hits++; else stats.misses++;
+      if (a) { stats.hits++; w.missRun = 0; } else { stats.misses++; w.missRun = (w.missRun || 0) + 1; }
       observe(w, a, Date.now());
       await new Promise((r) => setTimeout(r, 400));
     }
@@ -196,12 +219,14 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       const hasDep = !!(body.actualDepUtc || body.actualDep), hasArr = !!(body.actualArrUtc || body.actualArr);
       if (w.takeoffAt && !hasDep) { out.actualDepUtc = fmtU(w.takeoffAt); out.actualDep = fmtL(w.takeoffAt, body.scheduledDep, body.scheduledDepUtc); }
       if (w.landedAt && !hasArr) { out.actualArrUtc = fmtU(w.landedAt); out.actualArr = fmtL(w.landedAt, body.scheduledArr, body.scheduledArrUtc); }
-      const depDelay = w.takeoffAt ? Math.round((w.takeoffAt - TAXI_OUT - sd) / MIN) : null;
+      const depDelay = w.takeoffAt ? Math.round((w.takeoffAt - taxiOut(w.from) - sd) / MIN) : null;
       const arrDelay = w.landedAt ? Math.round((w.landedAt + TAXI_IN - sa) / MIN) : null;
-      const delay = arrDelay != null ? arrDelay : depDelay;
+      const eta = !w.landedAt ? etaOf(w, Date.now()) : null;
+      const etaDelay = eta ? Math.round((eta - sa) / MIN) : null;
+      const delay = arrDelay != null ? arrDelay : etaDelay != null ? etaDelay : depDelay;
       if (delay != null && !(Number(body.delayMinutes) > 0)) out.delayMinutes = Math.max(0, delay);
-      if (!w.landedAt && depDelay != null && depDelay >= 5 && (!body.revisedArrUtc || ms(body.revisedArrUtc) <= sa)) {
-        out.revisedArrUtc = fmtU(sa + depDelay * MIN); out.revisedArr = fmtL(sa + depDelay * MIN, body.scheduledArr, body.scheduledArrUtc);
+      if (!w.landedAt && eta && etaDelay >= 5 && (!body.revisedArrUtc || ms(body.revisedArrUtc) <= sa)) {
+        out.revisedArrUtc = fmtU(eta); out.revisedArr = fmtL(eta, body.scheduledArr, body.scheduledArrUtc);
       }
       const now = Date.now();
       if (w.landedAt) out.status = "Arrived";
@@ -209,7 +234,7 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       if (w.landedAt) { delete out._noActualTimes; delete out._arrivalInferred; }
       else if (w.takeoffAt) delete out._arrivalInferred;
       out._actualFrom = "adsb.lol";
-      out._adsb = { takeoff: w.takeoffAt ? new Date(w.takeoffAt).toISOString() : null, takeoffQ: w.takeoffQ || null, landed: w.landedAt ? new Date(w.landedAt).toISOString() : null, landedQ: w.landedQ || null, depDelayMin: depDelay, arrDelayMin: arrDelay };
+      out._adsb = { takeoff: w.takeoffAt ? new Date(w.takeoffAt).toISOString() : null, takeoffQ: w.takeoffQ || null, landed: w.landedAt ? new Date(w.landedAt).toISOString() : null, landedQ: w.landedQ || null, depDelayMin: depDelay, arrDelayMin: arrDelay, eta: eta ? new Date(eta).toISOString() : null };
       return out;
     } catch { return body; }
   }

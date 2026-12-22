@@ -1292,7 +1292,13 @@ function inferStatus(result) {
       const depMs = new Date(String(depIso).replace(" ", "T")).getTime();
       if (!isNaN(depMs) && depMs < now && arrMs > now) {
         if (!result.status || lower === "unknown" || lower === "scheduled") {
-          result.status = "Active";
+          // The clock alone does not prove the plane left (Air India Express IX1280, 22 Dec: no source had a time, we said "Active" from 19:55
+          // and the app drew it flying, but it took off at 21:02). With no actual departure and no live position, keep it "Scheduled" and flag it
+          // for 75 min after the timetable; after that "Active" is a fair guess, still flagged as inferred.
+          const hasDepEvidence = !!(result.actualDep || result.actualDepUtc || result.liveLat != null);
+          const minsPast = (now - depMs) / 60000;
+          if (!hasDepEvidence && minsPast < 75) { result.status = "Scheduled"; result._departureUnconfirmed = true; }
+          else { result.status = "Active"; if (!hasDepEvidence) result._statusInferred = true; }
         }
       }
     }
