@@ -1432,6 +1432,7 @@ app.get("/provider-status", (req, res) => {
     pausedUntil: Object.fromEntries(Object.entries(rateLimited).map(([k, v]) => [k, v > now ? new Date(v).toISOString() : null])),
     cacheEntries: Object.keys(flightCache).length,
     persistentCache: firestoreAdmin.enabled(),
+    adsbTracker: (() => { try { return flightTracker.status(); } catch { return null; } })(),
     keysConfigured: { aerodatabox: !!process.env.AERODATABOX_KEY, airlabs: !!(process.env.AIRLABS_KEY || process.env.AIRLABS_API_KEY), aviationstack: !!(process.env.AVIATIONSTACK_KEY || API_KEY) },
   });
 });
@@ -1469,10 +1470,20 @@ function adbLegWindow(f) {
   } catch { return null; }
 }
 
+// ADS-B tracker (adsbTracker.js): real take-off / landing times for flights no provider reports, laid over the answer only where times are missing
+const flightTracker = require("./adsbTracker").create({ axios, firestoreAdmin: { enabled: () => firestoreAdmin.enabled(), cacheGet: (k) => firestoreAdmin.cacheGet(k), cacheSet: (k, d) => firestoreAdmin.cacheSet(k, d) }, shiftIsoStr });   // lazy: firestoreAdmin is required further down
+flightTracker.start();
+app.get("/flight-track", (req, res) => {   // debug: what the tracker has seen for a flight
+  const fn = String(req.query.flightNumber || ""), date = String(req.query.date || "");
+  res.json({ tracker: flightTracker.status(), watch: flightTracker.debug(fn, date) });
+});
+
 app.get("/flight-info", async (req, res) => {
   try {
     const { flightNumber, date } = req.query;
     usage.flightInfoReq++;
+    const sendJson = res.json.bind(res);
+    res.json = (body) => { try { flightTracker.touch(body); } catch {} return sendJson(flightTracker.apply(body)); };
     { const who = String(req.headers["user-agent"] || "").includes("node") ? "server(push poller)" : (req.query.maxAge ? "alerts" : "app"); usage.byCaller[who] = (usage.byCaller[who] || 0) + 1; }
     if (!flightNumber) return res.status(400).json({ error: "Flight number required" });
 

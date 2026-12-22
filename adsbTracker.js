@@ -1,0 +1,230 @@
+// ── ADS-B flight tracker: real take-off / landing times for flights that no data source reports ───────────────────────────
+// Air India Express / IndiGo etc. on domestic routes often come with NO actual or revised times (IX1097, IX1069, IX1280 on 21 Dec: Google
+// said "arrived late", we said Arrived, delay 0). The free adsb.lol feed knows where the aircraft is, so for a flight someone is looking at,
+// the backend watches the callsign: first airborne fix = take-off, vanishing / on the ground near the destination = landing.
+// The measured times are laid over the /flight-info answer ONLY where the providers gave none. Fixes are shared by every phone that asks.
+//
+// Budget: adsb.lol allows 500 requests / day per IP without a key. This tracker stops at ADSB_TRACK_CAP (default 350, 800 with ADSBLOL_KEY),
+// at most MAX_CALLS per flight, and only flights asked about inside their window are ever watched.
+const KM = 6371;
+const rad = (d) => (d * Math.PI) / 180;
+function km(a, b) {
+  const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * KM * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+const ms = (s) => { const t = Date.parse(String(s || "").replace(" ", "T")); return Number.isFinite(t) ? t : null; };
+const MIN = 60000;
+const TAXI_OUT = 12 * MIN, TAXI_IN = 6 * MIN;          // runway time → gate time, to compare with the airline's gate-based schedule
+const MAX_CALLS = 70, MAX_WATCHES = 60;
+
+function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
+  const watches = new Map();
+  const dayCount = { key: "", n: 0 };
+  const stats = { polls: 0, hits: 0, misses: 0, takeoffs: 0, landings: 0, capped: 0, offRoute: 0 };
+  const enabled = () => process.env.ADSB_TRACK !== "off";
+  const dailyCap = () => Number(process.env.ADSB_TRACK_CAP) || (process.env.ADSBLOL_KEY ? 800 : 350);
+  const fmtU = (t) => new Date(t).toISOString().slice(0, 16).replace("T", " ") + "Z";
+  const fmtL = (t, refLocal, refUtc) => {
+    try { const base = ms(refUtc); return refLocal && base ? shiftIsoStr(refLocal, Math.round((t - base) / MIN)) : fmtU(t); } catch { return fmtU(t); }
+  };
+
+  const keyOf = (body) => {
+    const fn = String(body?.flightNumber || "").replace(/\s/g, "").toUpperCase(), sd = ms(body?.scheduledDepUtc);
+    return fn && sd ? `${fn}|${new Date(sd).toISOString().slice(0, 10)}` : null;
+  };
+
+  // Called for every /flight-info answer: starts watching a flight that has no real arrival time while it is inside its window.
+  function touch(body) {
+    try {
+      if (!enabled() || !body || body.found === false) return null;
+      const key = keyOf(body);
+      if (!key) return null;
+      let w = watches.get(key);
+      const now = Date.now(), sd = ms(body.scheduledDepUtc), sa = ms(body.scheduledArrUtc);
+      if (!sd || !sa) return w || null;
+      if (/cancel|divert/i.test(body.status || "")) return w || null;
+      if (body.actualArrUtc || body.actualArr) return w || null;                      // a provider already has the landing: nothing to measure
+      const arrRef = Math.max(sa, ms(body.revisedArrUtc) || 0);
+      if (!w && (now < sd - 3 * 3600000 || now > arrRef + 4 * 3600000)) return null;   // outside the window: do not start
+      if (!w) {
+        if (watches.size >= MAX_WATCHES) {
+          const old = [...watches.entries()].sort((a, b) => a[1].lastReq - b[1].lastReq)[0];
+          if (old) watches.delete(old[0]);
+        }
+        w = { key, fn: key.split("|")[0], created: now, calls: 0, lastPoll: 0, samples: [], offRoute: 0 };
+        watches.set(key, w);
+        restore(w);
+      }
+      w.lastReq = now;
+      w.sd = sd; w.sa = sa; w.revArr = ms(body.revisedArrUtc) || null;
+      const icao = body.airlineIcao, num = String(body.flightNumber || "").replace(/^[A-Z0-9]{2}\s*/i, "").replace(/\s/g, "");
+      w.cs = (body.callSign || (icao && num ? icao + num : "")).toUpperCase().replace(/\s/g, "");
+      w.reg = body.aircraftReg || w.reg || ""; w.hex = body.aircraftIcao24 || w.hex || "";
+      if (Number.isFinite(+body.fromLat) && Number.isFinite(+body.toLat) && body.fromLat != null && body.toLat != null) {
+        w.dep = { lat: +body.fromLat, lon: +body.fromLng }; w.arr = { lat: +body.toLat, lon: +body.toLng };
+      }
+      if ((body.actualDepUtc || body.actualDep) && !w.takeoffAt) { w.takeoffAt = ms(body.actualDepUtc) || ms(body.actualDep); w.takeoffSrc = "provider"; }
+      return w;
+    } catch { return null; }
+  }
+
+  async function restore(w) {
+    try {
+      if (!firestoreAdmin?.enabled?.()) return;
+      const d = await firestoreAdmin.cacheGet("track:" + w.key);
+      if (!d?.json) return;
+      const s = JSON.parse(d.json);
+      for (const k of ["takeoffAt", "takeoffQ", "takeoffSrc", "landedAt", "landedQ", "lastAirAt", "lastAir", "lastGroundAt", "done"]) if (s[k] != null && w[k] == null) w[k] = s[k];
+      w.calls = Math.max(w.calls, s.calls || 0);
+    } catch {}
+  }
+  function save(w) {
+    try {
+      if (!firestoreAdmin?.enabled?.()) return;
+      const { takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls } = w;
+      firestoreAdmin.cacheSet("track:" + w.key, { takeoffAt, takeoffQ, takeoffSrc, landedAt, landedQ, lastAirAt, lastAir, lastGroundAt, done, calls }).catch(() => {});
+    } catch {}
+  }
+
+  function onRoute(w, pos) {
+    if (!w.dep || !w.arr) return true;
+    const d0 = km(w.dep, w.arr);
+    return km(w.dep, pos) + km(pos, w.arr) <= d0 * 1.2 + 80;
+  }
+
+  // One aircraft fix (or null) → take-off / landing state.
+  function observe(w, a, now) {
+    if (a) {
+      const onGround = a.alt_baro === "ground";
+      const alt = typeof a.alt_baro === "number" ? a.alt_baro : 0;
+      const gsKt = Number.isFinite(+a.gs) ? +a.gs : 0, kph = gsKt * 1.852;
+      const seen = Number.isFinite(+a.seen_pos) ? +a.seen_pos : (Number.isFinite(+a.seen) ? +a.seen : 0);
+      const posT = now - seen * 1000, pos = { lat: +a.lat, lon: +a.lon };
+      if (!onRoute(w, pos)) { w.offRoute++; stats.offRoute++; return; }
+      const dDep = w.dep ? km(w.dep, pos) : null, dArr = w.arr ? km(w.arr, pos) : null;
+      w.samples.push({ t: Math.round(posT / 1000), la: +pos.lat.toFixed(3), lo: +pos.lon.toFixed(3), alt: onGround ? "g" : alt, gs: Math.round(gsKt) });
+      if (w.samples.length > 14) w.samples.shift();
+      const airborne = !onGround && kph >= 180;
+      if (airborne) {
+        w.lastAirAt = posT; w.lastAir = { dDep, dArr, alt, gs: gsKt };
+        if (!w.takeoffAt) {
+          // time since lift-off ≈ distance flown / average speed (slower while climbing)
+          const spent = dDep == null ? 5 * MIN : dDep < 40 ? (dDep / 300) * 3600000 : (dDep / Math.max(300, kph * 0.8)) * 3600000;
+          let est = posT - Math.min(spent, 40 * MIN);
+          if (w.lastGroundAt && posT - w.lastGroundAt < 25 * MIN) est = Math.max(est, w.lastGroundAt);
+          est = Math.max(est, w.sd - 60 * MIN);
+          w.takeoffAt = Math.min(est, posT); w.takeoffSrc = "adsb"; w.takeoffQ = dDep != null && dDep < 80 ? "good" : "approx";
+          stats.takeoffs++; save(w);
+        }
+      } else if (onGround) {
+        if (!w.takeoffAt && dDep != null && dDep < 20) w.lastGroundAt = posT;
+        if (w.takeoffAt && !w.landedAt && dArr != null && dArr < 15 && posT > w.takeoffAt + 15 * MIN) {
+          w.landedAt = posT - 90000; w.landedQ = "good"; w.done = true; stats.landings++; save(w);
+        }
+      }
+    } else if (w.takeoffAt && !w.landedAt && w.lastAir && w.lastAirAt) {
+      // the aircraft was flying and is gone: low and close to the destination = landed (the receiver loses it on the ground)
+      const since = now - w.lastAirAt;
+      if (since >= 6 * MIN && w.lastAir.dArr != null && w.lastAir.dArr < 90 && w.lastAir.alt < 15000) {
+        const approach = Math.min((w.lastAir.dArr / Math.max(150, w.lastAir.gs * 1.852 * 0.7)) * 3600000, 15 * MIN);
+        w.landedAt = w.lastAirAt + approach; w.landedQ = "approx"; w.done = true; stats.landings++; save(w);
+      }
+    }
+  }
+
+  async function fetchAircraft(w) {
+    const tries = [];
+    if (w.hex) tries.push(`hex/${encodeURIComponent(String(w.hex).toLowerCase())}`);
+    if (w.cs) tries.push(`callsign/${encodeURIComponent(w.cs)}`);
+    for (const t of tries) {
+      if (dayCount.n >= dailyCap()) { stats.capped++; return undefined; }
+      dayCount.n++; w.calls++; stats.polls++;
+      try {
+        const r = await axios.get(`https://api.adsb.lol/v2/${t}`, { timeout: 7000, headers: process.env.ADSBLOL_KEY ? { "x-api-key": process.env.ADSBLOL_KEY } : {} });
+        const list = (r.data?.ac || []).filter((x) => x && x.lat != null && x.lon != null);
+        const a = t.startsWith("callsign") ? list.find((x) => String(x.flight || "").trim().toUpperCase() === w.cs) : list[0];
+        if (a) return a;
+      } catch (e) { if (e?.response?.status === 429) { stats.capped++; return undefined; } }
+    }
+    return null;
+  }
+
+  function interval(w, now) {
+    if (!w.takeoffAt) return now < w.sd + 3 * 3600000 ? 4 * MIN : 8 * MIN;
+    const depDelay = Math.max(0, w.takeoffAt - TAXI_OUT - w.sd);
+    const arrEst = (w.revArr && w.revArr > w.sa ? w.revArr : w.sa + depDelay);
+    return arrEst - now > 45 * MIN ? 12 * MIN : 3 * MIN;
+  }
+
+  function due(w, now) {
+    if (w.done || w.landedAt) return false;
+    if (!w.cs && !w.hex) return false;
+    if (w.calls >= MAX_CALLS) return false;
+    if (now - (w.lastReq || 0) > 8 * 3600000) return false;                          // nobody is looking any more
+    if (now < w.sd - 40 * MIN) return false;
+    if (now > Math.max(w.sa, w.revArr || 0) + 4 * 3600000) { w.done = true; return false; }
+    return now - w.lastPoll >= interval(w, now);
+  }
+
+  async function tick() {
+    if (!enabled()) return;
+    const now = Date.now();
+    const day = new Date().toISOString().slice(0, 10);
+    if (dayCount.key !== day) { dayCount.key = day; dayCount.n = 0; }
+    for (const w of watches.values()) {
+      if (!due(w, now)) continue;
+      w.lastPoll = now;
+      const a = await fetchAircraft(w);
+      if (a === undefined) continue;
+      if (a) stats.hits++; else stats.misses++;
+      observe(w, a, Date.now());
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+
+  // Lay the measured times over a /flight-info answer, only where the providers gave none. Never mutates the cached object.
+  function apply(body) {
+    try {
+      if (!body || body.found === false) return body;
+      const key = keyOf(body), w = key && watches.get(key);
+      if (!w || (!w.takeoffAt && !w.landedAt)) return body;
+      const sd = ms(body.scheduledDepUtc), sa = ms(body.scheduledArrUtc);
+      if (!sd || !sa) return body;
+      if (/cancel|divert/i.test(body.status || "")) return body;
+      const out = { ...body };
+      const hasDep = !!(body.actualDepUtc || body.actualDep), hasArr = !!(body.actualArrUtc || body.actualArr);
+      if (w.takeoffAt && !hasDep) { out.actualDepUtc = fmtU(w.takeoffAt); out.actualDep = fmtL(w.takeoffAt, body.scheduledDep, body.scheduledDepUtc); }
+      if (w.landedAt && !hasArr) { out.actualArrUtc = fmtU(w.landedAt); out.actualArr = fmtL(w.landedAt, body.scheduledArr, body.scheduledArrUtc); }
+      const depDelay = w.takeoffAt ? Math.round((w.takeoffAt - TAXI_OUT - sd) / MIN) : null;
+      const arrDelay = w.landedAt ? Math.round((w.landedAt + TAXI_IN - sa) / MIN) : null;
+      const delay = arrDelay != null ? arrDelay : depDelay;
+      if (delay != null && !(Number(body.delayMinutes) > 0)) out.delayMinutes = Math.max(0, delay);
+      if (!w.landedAt && depDelay != null && depDelay >= 5 && (!body.revisedArrUtc || ms(body.revisedArrUtc) <= sa)) {
+        out.revisedArrUtc = fmtU(sa + depDelay * MIN); out.revisedArr = fmtL(sa + depDelay * MIN, body.scheduledArr, body.scheduledArrUtc);
+      }
+      const now = Date.now();
+      if (w.landedAt) out.status = "Arrived";
+      else if (w.takeoffAt && w.lastAirAt && now - w.lastAirAt < 25 * MIN) out.status = "Active";
+      if (w.landedAt) { delete out._noActualTimes; delete out._arrivalInferred; }
+      else if (w.takeoffAt) delete out._arrivalInferred;
+      out._actualFrom = "adsb.lol";
+      out._adsb = { takeoff: w.takeoffAt ? new Date(w.takeoffAt).toISOString() : null, takeoffQ: w.takeoffQ || null, landed: w.landedAt ? new Date(w.landedAt).toISOString() : null, landedQ: w.landedQ || null, depDelayMin: depDelay, arrDelayMin: arrDelay };
+      return out;
+    } catch { return body; }
+  }
+
+  function debug(fn, date) {
+    const k = `${String(fn || "").replace(/\s/g, "").toUpperCase()}|${date}`;
+    const w = watches.get(k);
+    return w ? { key: k, ...w, takeoffISO: w.takeoffAt ? new Date(w.takeoffAt).toISOString() : null, landedISO: w.landedAt ? new Date(w.landedAt).toISOString() : null } : null;
+  }
+  const status = () => ({ enabled: enabled(), watching: watches.size, today: dayCount.n, cap: dailyCap(), ...stats });
+
+  let timer = null;
+  function start() { if (!timer) timer = setInterval(() => tick().catch(() => {}), 60000); return timer; }
+
+  return { touch, apply, tick, start, observe, debug, status, _watches: watches };
+}
+
+module.exports = { create };
