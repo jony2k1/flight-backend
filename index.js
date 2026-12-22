@@ -1453,7 +1453,7 @@ app.get("/live-position", async (req, res) => {
     let cs = String(req.query.callsign || "").toUpperCase().replace(/\s/g, "");
     let reg = String(req.query.reg || "").toUpperCase();
     let hex = String(req.query.hex || "").toLowerCase();
-    const known = (fn && (flightCache[`v3-${fn}-${date}`] || flightCache[`v3-${fn}`]))?.data;
+    const known = (fn && (flightCache[`v4-${fn}-${date}`] || flightCache[`v4-${fn}`]))?.data;
     if (known && known.found !== false) {
       if (!cs) cs = known.callSign || (known.airlineIcao ? known.airlineIcao + String(known.flightNumber || fn).replace(/\s/g, "").slice(2) : "");
       if (!reg) reg = known.aircraftReg || "";
@@ -1501,7 +1501,7 @@ app.get("/flight-info", async (req, res) => {
       return res.json({ found: false, reason: "invalid_flight_number" });
     }
     // v3 = added fromLat/fromLng/toLat/toLng for OfflineTracker
-    const cacheKey = date ? `v3-${fn}-${date}` : `v3-${fn}`;
+    const cacheKey = (date ? `v4-${fn}-${date}` : `v4-${fn}`) + (req.query.from ? `-${String(req.query.from).toUpperCase()}` : "");
 
     const isAlert = !!req.query.maxAge;      // the push poller (and only it) asks with maxAge
     if (flightCache[cacheKey]) {
@@ -1591,7 +1591,23 @@ app.get("/flight-info", async (req, res) => {
           // flight lists last night's already-landed leg first. Prefer the leg whose
           // scheduled departure date matches the date the user saved.
           const depDate = (f) => String(f?.departure?.scheduledTime?.local || f?.departure?.revisedTime?.local || "").slice(0, 10);
-          const leg = r.data.find(f => depDate(f) === d) || r.data[0];
+          // A flight number that flies several legs the same day (IX2661: PNQ-NAG 00:15, then MAA-PNQ 21:55) lists them all for that date. The first
+          // match used to win, which for today's flight is a leg that landed hours ago. For a date near today pick the leg in progress, else the next
+          // one to depart, else the last one; ?from= / ?to= (IATA) choose a leg explicitly.
+          const sameDay = r.data.filter(f => depDate(f) === d);
+          let leg = sameDay[0] || r.data[0];
+          const wantFrom = String(req.query.from || "").toUpperCase(), wantTo = String(req.query.to || "").toUpperCase();
+          if (wantFrom || wantTo) {
+            const hit = (sameDay.length ? sameDay : r.data).find(f => (!wantFrom || f.departure?.airport?.iata === wantFrom) && (!wantTo || f.arrival?.airport?.iata === wantTo));
+            if (hit) leg = hit;
+          } else if (sameDay.length > 1 && Math.abs(Date.parse(`${d}T12:00:00Z`) - Date.now()) < 36 * 3600000) {
+            const nowMs = Date.now();
+            const wins = sameDay.map(f => ({ f, w: adbLegWindow(f) })).filter(x => x.w).sort((a, b) => a.w.dep - b.w.dep);
+            const flying = wins.find(x => nowMs >= x.w.dep - 45 * 60000 && nowMs <= x.w.arr + 20 * 60000);
+            const next = wins.find(x => x.w.dep > nowMs);
+            const pick = flying || next || wins[wins.length - 1];
+            if (pick) leg = pick.f;
+          }
           if (date) { flight = leg; break; }
           // NO date given (the app's search box): the first date with data used to win — and that is "today" in UTC, which for an overnight /
           // after-midnight flight is YESTERDAY's already-landed leg (QR1238 showed "Landed" while it was in the air). Keep one leg per date and
