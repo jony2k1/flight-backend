@@ -182,8 +182,9 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       return w.lastAirAt + (w.lastAir.dArr / eff) * 3600000 + TAXI_IN;
     }
     if (!w.takeoffAt) return null;
-    const block = w.flightMs || Math.max(40 * MIN, (w.sa - w.sd) - 30 * MIN);
-    return w.takeoffAt + block + TAXI_IN;
+    // take-off is a runway time, and the scheduled gate-to-gate block already holds taxi-out + flying + taxi-in: only taxi-out comes off it
+    const block = w.sa > w.sd ? w.sa - w.sd : w.flightMs || 60 * MIN;
+    return w.takeoffAt + Math.max(30 * MIN, block - taxiOut(w.from));
   }
 
   function due(w, now) {
@@ -228,11 +229,12 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
       if (w.landedAt && !hasArr) { out.actualArrUtc = fmtU(w.landedAt); out.actualArr = fmtL(w.landedAt, body.scheduledArr, body.scheduledArrUtc); }
       const depDelay = w.takeoffAt ? Math.round((w.takeoffAt - taxiOut(w.from) - sd) / MIN) : null;
       const arrDelay = w.landedAt ? Math.round((w.landedAt + TAXI_IN - sa) / MIN) : null;
-      const eta = !w.landedAt ? etaOf(w, Date.now()) : null;
+      const eta = !w.landedAt && !hasArr ? etaOf(w, Date.now()) : null;
       const etaDelay = eta ? Math.round((eta - sa) / MIN) : null;
       const delay = arrDelay != null ? arrDelay : etaDelay != null ? etaDelay : depDelay;
       if (delay != null && !(Number(body.delayMinutes) > 0)) out.delayMinutes = Math.max(0, delay);
-      if (!w.landedAt && eta && etaDelay >= 5 && (!body.revisedArrUtc || ms(body.revisedArrUtc) <= sa)) {
+      // _arrShifted = the arrival is only "schedule + departure delay" (our own guess, not a source's), so the measured estimate replaces it
+      if (eta && (body._arrShifted || (etaDelay >= 5 && (!body.revisedArrUtc || ms(body.revisedArrUtc) <= sa)))) {
         out.revisedArrUtc = fmtU(eta); out.revisedArr = fmtL(eta, body.scheduledArr, body.scheduledArrUtc);
       }
       const now = Date.now();
