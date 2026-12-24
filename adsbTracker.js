@@ -13,6 +13,11 @@ function km(a, b) {
   const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
   return 2 * KM * Math.asin(Math.min(1, Math.sqrt(h)));
 }
+function bearing(a, b) {
+  const y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat));
+  const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lon - a.lon));
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
 const ms = (s) => { const t = Date.parse(String(s || "").replace(" ", "T")); return Number.isFinite(t) ? t : null; };
 const MIN = 60000;
 const TAXI_IN = 6 * MIN;                                // runway time → gate time, to compare with the airline's gate-based schedule
@@ -143,17 +148,31 @@ function create({ axios, firestoreAdmin, shiftIsoStr, log = console.log }) {
     }
   }
 
+  // An airframe found by hex / registration may be flying another leg (the one that brought it in, or the next one): a callsign that is not
+  // ours is believed only while it is in the air, past the departure side of the route and pointing at the destination.
+  function isThisLeg(w, a) {
+    const cs = String(a.flight || "").trim().toUpperCase();
+    if (cs === w.cs) return true;
+    if (a.alt_baro === "ground") return !cs;
+    if (!w.dep || !w.arr || !Number.isFinite(+a.track)) return false;
+    const pos = { lat: +a.lat, lon: +a.lon };
+    const off = Math.abs(((+a.track - bearing(pos, w.arr) + 540) % 360) - 180);
+    return km(pos, w.arr) < km(w.dep, w.arr) - 40 && off < 60;
+  }
+
   async function fetchAircraft(w) {
     const tries = [];
     if (w.hex) tries.push(`hex/${encodeURIComponent(String(w.hex).toLowerCase())}`);
     if (w.cs) tries.push(`callsign/${encodeURIComponent(w.cs)}`);
+    // some flights never show up under the flight-number callsign (IX1280, 23 Dec: the app found VT-BWB, this tracker never did)
+    if (w.reg) tries.push(`reg/${encodeURIComponent(String(w.reg).toUpperCase())}`);
     for (const t of tries) {
       if (dayCount.n >= dailyCap()) { stats.capped++; return undefined; }
       dayCount.n++; w.calls++; stats.polls++;
       try {
         const r = await axios.get(`https://api.adsb.lol/v2/${t}`, { timeout: 7000, headers: process.env.ADSBLOL_KEY ? { "x-api-key": process.env.ADSBLOL_KEY } : {} });
         const list = (r.data?.ac || []).filter((x) => x && x.lat != null && x.lon != null);
-        const a = t.startsWith("callsign") ? list.find((x) => String(x.flight || "").trim().toUpperCase() === w.cs) : list[0];
+        const a = t.startsWith("callsign") ? list.find((x) => String(x.flight || "").trim().toUpperCase() === w.cs) : list.find((x) => isThisLeg(w, x));
         if (a) return a;
       } catch (e) { if (e?.response?.status === 429) { stats.capped++; return undefined; } }
     }
