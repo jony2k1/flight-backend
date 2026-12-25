@@ -113,7 +113,10 @@ function create({ axios, shiftIsoStr, log = console.log }) {
       if (rows === null) return undefined;
       const flying = (rows[0]?.tracks || []).filter((p) => p && p.lat != null && p.lon != null && (p.alt > 0 || p.gspeed > 80));
       if (flying.length < 2) return null;
-      return { points: thin(flying), landed: !!leg.landed };
+      // the newest point is also the best position there is: the app puts the aircraft there when it is newer than the live fix
+      const p = flying[flying.length - 1];
+      const last = { lat: +p.lat, lng: +p.lon, altFt: Number(p.alt) || 0, speedKph: Math.round((Number(p.gspeed) || 0) * 1.852), heading: Number.isFinite(+p.track) ? +p.track : null, atMs: ms(p.timestamp) };
+      return { points: thin(flying), last, landed: !!leg.landed };
     }).then((v) => v || null);
   }
 
