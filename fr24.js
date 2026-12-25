@@ -4,9 +4,11 @@
 //  · nothing is written to disk or Firestore: everything lives in memory
 //  · "Flightradar24" travels with the data (liveFeed) so the app can credit it
 //  · FR24_TIMES lays their times over another provider's answer, which needs their written yes first
-// Credits: light position 6 per flight, summary 2, an empty answer 1. Explorer allows 10 requests a minute.
+// Credits: light position 6 per flight, summary 2, full flown track 40, an empty answer 1. Explorer allows 10 requests a minute.
+// To spend few credits one position is reused and the app estimates in between: a new one every FR24_CRUISE_MIN (15) minutes in
+// cruise, every 3 minutes while climbing, descending or near arrival.
 const BASE = "https://fr24api.flightradar24.com/api";
-const LIVE_TTL = 90000, MISS_TTL = 3 * 60000, FAIL_TTL = 30000, PER_MINUTE = 8;
+const BUSY_TTL = 3 * 60000, MISS_TTL = 3 * 60000, FAIL_TTL = 30000, PER_MINUTE = 8;
 const MIN = 60000;
 const ms = (s) => { const t = Date.parse(String(s || "").replace(" ", "T")); return Number.isFinite(t) ? t : null; };
 const LIVE_KEYS = ["liveIcao24", "liveCallSign", "liveLat", "liveLng", "liveAltFt", "liveAltMeters", "liveOnGround", "liveSpeedKph", "liveSpeedMs",
@@ -21,17 +23,25 @@ function create({ axios, shiftIsoStr, log = console.log }) {
   const liveOn = () => process.env.FR24_LIVE === "on" && !!token();
   const timesOn = () => liveOn() && process.env.FR24_TIMES === "on";
   const dailyCap = () => Number(process.env.FR24_DAILY_CAP) || 1500;
+  const cruiseMs = () => (Number(process.env.FR24_CRUISE_MIN) || 15) * 60000;
+
+  // how long one position may be reused before FR24 is asked again
+  function liveTtl(fix, arrMs) {
+    if (fix.liveAltFt < 28000 || Math.abs(fix.liveVerticalRate || 0) > 2.5) return BUSY_TTL;   // climbing / descending
+    if (!arrMs) return cruiseMs();
+    return Math.max(BUSY_TTL, Math.min(cruiseMs(), arrMs - Date.now() - 45 * 60000));          // the last 45 min count as descent
+  }
 
   // rows, or null when we did not ask (limits) or the call failed
-  async function get(path, perRow) {
+  async function get(path, perRow, timeout = 7000) {
     const now = Date.now(), today = new Date().toISOString().slice(0, 10);
     if (day.key !== today) { day.key = today; day.credits = 0; }
     while (sent.length && now - sent[0] > 60000) sent.shift();
     if (sent.length >= PER_MINUTE || day.credits >= dailyCap()) { stats.skipped++; return null; }
     sent.push(now); stats.calls++;
     try {
-      const r = await axios.get(BASE + path, { timeout: 7000, headers: { Authorization: `Bearer ${token()}`, Accept: "application/json", "Accept-Version": "v1" } });
-      const rows = Array.isArray(r.data?.data) ? r.data.data : [];
+      const r = await axios.get(BASE + path, { timeout, headers: { Authorization: `Bearer ${token()}`, Accept: "application/json", "Accept-Version": "v1" } });
+      const rows = Array.isArray(r.data) ? r.data : Array.isArray(r.data?.data) ? r.data.data : [];
       day.credits += rows.length ? rows.length * perRow : 1;
       if (rows.length) stats.hits++; else stats.empty++;
       return rows;
@@ -52,10 +62,10 @@ function create({ axios, shiftIsoStr, log = console.log }) {
   const clean = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 
   // Same field names as the adsb.lol / OpenSky helpers, so the app reads it the same way.
-  function live(flightNumber) {
+  function live(flightNumber, arrMs) {
     const fn = clean(flightNumber);
     if (!fn || !liveOn()) return Promise.resolve(null);
-    return shared(`live:${fn}`, (v) => (v ? LIVE_TTL : v === null ? MISS_TTL : FAIL_TTL), async () => {
+    return shared(`live:${fn}`, (v) => (v ? liveTtl(v, arrMs) : v === null ? MISS_TTL : FAIL_TTL), async () => {
       const rows = await get(`/live/flight-positions/light?flights=${fn}&limit=1`, 6);
       if (rows === null) return undefined;
       const a = rows.find((x) => x && x.lat != null && x.lon != null);
@@ -83,11 +93,44 @@ function create({ axios, shiftIsoStr, log = console.log }) {
     return shared(`sum:${fn}:${iso(sd).slice(0, 10)}`, (v) => (v?.landed ? 6 * 60 * MIN : v === undefined ? FAIL_TTL : 10 * MIN), async () => {
       const rows = await get(`/flight-summary/light?flights=${fn}&flight_datetime_from=${iso(sd - 6 * 60 * MIN)}&flight_datetime_to=${iso(Math.min(Date.now(), sd + 18 * 60 * MIN))}`, 2);
       if (rows === null) return undefined;
-      const near = rows.map((r) => ({ takeoff: ms(r.datetime_takeoff), landed: ms(r.datetime_landed) }))
+      const near = rows.map((r) => ({ id: r.fr24_id, takeoff: ms(r.datetime_takeoff), landed: ms(r.datetime_landed) }))
         .filter((r) => r.takeoff && r.takeoff > sd - 2 * 60 * MIN && r.takeoff < sd + 12 * 60 * MIN)
         .sort((a, b) => Math.abs(a.takeoff - sd) - Math.abs(b.takeoff - sd));
       return near[0] || null;
     });
+  }
+
+  // Where the aircraft has really been since take-off, thinned for the phone: [[lat, lng, unix s], …]
+  function track(flightNumber, sd) {
+    const fn = clean(flightNumber);
+    if (!fn || !liveOn() || !Number.isFinite(sd)) return Promise.resolve(null);
+    const ttl = (v) => (v ? (v.landed ? 6 * 60 * MIN : 30 * MIN) : v === null ? MISS_TTL : FAIL_TTL);
+    return shared(`trk:${fn}:${new Date(sd).toISOString().slice(0, 10)}`, ttl, async () => {
+      const leg = await summary(fn, sd);
+      if (leg === undefined) return undefined;
+      if (!leg?.id) return null;                       // not taken off yet
+      const rows = await get(`/flight-tracks?flight_id=${encodeURIComponent(leg.id)}`, 40, 15000);
+      if (rows === null) return undefined;
+      const flying = (rows[0]?.tracks || []).filter((p) => p && p.lat != null && p.lon != null && (p.alt > 0 || p.gspeed > 80));
+      if (flying.length < 2) return null;
+      return { points: thin(flying), landed: !!leg.landed };
+    }).then((v) => v || null);
+  }
+
+  // a point every ~1/300 of the way, plus every real turn
+  function thin(pts) {
+    const km = (a, b) => Math.hypot((a.lat - b.lat) * 111, (a.lon - b.lon) * 111 * Math.cos((a.lat * Math.PI) / 180));
+    let total = 0;
+    for (let i = 1; i < pts.length; i++) total += km(pts[i - 1], pts[i]);
+    const step = Math.max(3, total / 300);
+    const out = [pts[0]];
+    for (let i = 1; i < pts.length - 1; i++) {
+      const last = out[out.length - 1], d = km(last, pts[i]);
+      const turned = Math.abs(((pts[i].track - last.track + 540) % 360) - 180) >= 6;
+      if (d >= step || (turned && d >= 2)) out.push(pts[i]);
+    }
+    out.push(pts[pts.length - 1]);
+    return out.map((p) => [+p.lat.toFixed(4), +p.lon.toFixed(4), Math.floor((ms(p.timestamp) || 0) / 1000)]);
   }
 
   const strip = (body) => { const out = { ...body }; for (const k of LIVE_KEYS) delete out[k]; return out; };
@@ -120,10 +163,10 @@ function create({ axios, shiftIsoStr, log = console.log }) {
     }
     const landed = out.status === "Arrived" && !!(out.actualArrUtc || out.actualArr);
     if (!landed && now > sd - 60 * MIN && now < (sa || sd + 12 * 60 * MIN) + 3 * 60 * MIN) {
-      const fix = await live(body.flightNumber);
+      const fix = await live(body.flightNumber, sa);
       if (fix) {
         const ageSec = Math.max(0, Math.floor(now / 1000) - fix.liveLastContact);
-        if (ageSec <= 15 * 60 && !fix.liveOnGround && fix.liveSpeedKph >= 60) Object.assign(out, fix, { liveAgeSec: ageSec, _fr24: true });
+        if (ageSec <= 20 * 60 && !fix.liveOnGround && fix.liveSpeedKph >= 60) Object.assign(out, fix, { liveAgeSec: ageSec, _fr24: true });
       }
     }
     return out;
@@ -131,7 +174,7 @@ function create({ axios, shiftIsoStr, log = console.log }) {
 
   const status = () => ({ live: liveOn(), times: timesOn(), creditsToday: day.credits, dailyCap: dailyCap(), ...stats });
 
-  return { liveOn, live, summary, overlay, strip, status };
+  return { liveOn, live, summary, track, overlay, strip, status };
 }
 
 module.exports = { create };

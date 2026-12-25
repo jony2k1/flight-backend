@@ -1454,7 +1454,9 @@ app.get("/live-position", async (req, res) => {
     let reg = String(req.query.reg || "").toUpperCase();
     let hex = String(req.query.hex || "").toLowerCase();
     if (wantsFr24(req)) {
-      const fix = await fr24.live(fn);
+      const info = (flightCache[`v4-${fn}-${date}`] || flightCache[`v4-${fn}`])?.data;
+      const arr = Date.parse(String(info?.revisedArrUtc || info?.scheduledArrUtc || "").replace(" ", "T"));
+      const fix = await fr24.live(fn, Number.isFinite(arr) ? arr : undefined);
       return res.json(fix ? { found: true, ...fix, liveAgeSec: Math.max(0, Math.floor(Date.now() / 1000) - fix.liveLastContact), fetchedAt: Date.now() } : { found: false, reason: "no_fix" });
     }
     const known = (fn && (flightCache[`v4-${fn}-${date}`] || flightCache[`v4-${fn}`]))?.data;
@@ -1487,6 +1489,12 @@ flightTracker.start();
 const fr24 = require("./fr24").create({ axios, shiftIsoStr });
 const wantsFr24 = (req) => req.query.fr24 === "1" && fr24.liveOn();
 app.get("/fr24-status", (req, res) => res.json(fr24.status()));
+app.get("/fr24-track", async (req, res) => {   // the flown path since take-off; dep = scheduled departure in ms
+  try {
+    const t = wantsFr24(req) ? await fr24.track(String(req.query.flightNumber || ""), Number(req.query.dep)) : null;
+    res.json(t ? { found: true, feed: "Flightradar24", ...t } : { found: false });
+  } catch (e) { res.status(500).json({ found: false, error: e.message }); }
+});
 app.get("/flight-track", (req, res) => {   // debug: what the tracker has seen for a flight
   const fn = String(req.query.flightNumber || ""), date = String(req.query.date || "");
   res.json({ tracker: flightTracker.status(), watch: flightTracker.debug(fn, date) });
