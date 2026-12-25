@@ -1,0 +1,137 @@
+// ── Flightradar24 API (paid). OFF unless FR24_LIVE=on; actual take-off / landing times additionally need FR24_TIMES=on ──────
+// Their terms (June 2026) shape this file:
+//  · never used to fill gaps in another live source for the same request: a request asking for FR24 gets FR24 positions or none
+//  · nothing is written to disk or Firestore: everything lives in memory
+//  · "Flightradar24" travels with the data (liveFeed) so the app can credit it
+//  · FR24_TIMES lays their times over another provider's answer, which needs their written yes first
+// Credits: light position 6 per flight, summary 2, an empty answer 1. Explorer allows 10 requests a minute.
+const BASE = "https://fr24api.flightradar24.com/api";
+const LIVE_TTL = 90000, MISS_TTL = 3 * 60000, FAIL_TTL = 30000, PER_MINUTE = 8;
+const MIN = 60000;
+const ms = (s) => { const t = Date.parse(String(s || "").replace(" ", "T")); return Number.isFinite(t) ? t : null; };
+const LIVE_KEYS = ["liveIcao24", "liveCallSign", "liveLat", "liveLng", "liveAltFt", "liveAltMeters", "liveOnGround", "liveSpeedKph", "liveSpeedMs",
+  "liveHeading", "liveVerticalRate", "liveOatC", "liveLastContact", "liveFeed", "liveAgeSec", "_openskyRejected"];
+
+function create({ axios, shiftIsoStr, log = console.log }) {
+  const cache = new Map();
+  const sent = [];
+  const day = { key: "", credits: 0 };
+  const stats = { calls: 0, hits: 0, empty: 0, errors: 0, skipped: 0 };
+  const token = () => process.env.FR24_API_TOKEN || "";
+  const liveOn = () => process.env.FR24_LIVE === "on" && !!token();
+  const timesOn = () => liveOn() && process.env.FR24_TIMES === "on";
+  const dailyCap = () => Number(process.env.FR24_DAILY_CAP) || 1500;
+
+  // rows, or null when we did not ask (limits) or the call failed
+  async function get(path, perRow) {
+    const now = Date.now(), today = new Date().toISOString().slice(0, 10);
+    if (day.key !== today) { day.key = today; day.credits = 0; }
+    while (sent.length && now - sent[0] > 60000) sent.shift();
+    if (sent.length >= PER_MINUTE || day.credits >= dailyCap()) { stats.skipped++; return null; }
+    sent.push(now); stats.calls++;
+    try {
+      const r = await axios.get(BASE + path, { timeout: 7000, headers: { Authorization: `Bearer ${token()}`, Accept: "application/json", "Accept-Version": "v1" } });
+      const rows = Array.isArray(r.data?.data) ? r.data.data : [];
+      day.credits += rows.length ? rows.length * perRow : 1;
+      if (rows.length) stats.hits++; else stats.empty++;
+      return rows;
+    } catch (e) { stats.errors++; log("FR24 error:", e?.response?.status || e.code || e.message); return null; }
+  }
+
+  // one upstream call per key per ttl, however many phones ask
+  function shared(key, ttlFor, load) {
+    const hit = cache.get(key);
+    if (hit && Date.now() < hit.until) return hit.value;
+    if (cache.size > 500) cache.clear();
+    const entry = { until: Date.now() + 10000 };
+    entry.value = load().then((v) => { entry.until = Date.now() + ttlFor(v); return v; });
+    cache.set(key, entry);
+    return entry.value;
+  }
+
+  const clean = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+  // Same field names as the adsb.lol / OpenSky helpers, so the app reads it the same way.
+  function live(flightNumber) {
+    const fn = clean(flightNumber);
+    if (!fn || !liveOn()) return Promise.resolve(null);
+    return shared(`live:${fn}`, (v) => (v ? LIVE_TTL : v === null ? MISS_TTL : FAIL_TTL), async () => {
+      const rows = await get(`/live/flight-positions/light?flights=${fn}&limit=1`, 6);
+      if (rows === null) return undefined;
+      const a = rows.find((x) => x && x.lat != null && x.lon != null);
+      if (!a) return null;
+      const altFt = Number(a.alt) || 0, gs = Number.isFinite(+a.gspeed) ? +a.gspeed : null;
+      return {
+        liveIcao24: String(a.hex || "").toLowerCase(), liveCallSign: a.callsign || "",
+        liveLat: +a.lat, liveLng: +a.lon,
+        liveAltFt: altFt, liveAltMeters: Math.round(altFt / 3.281),
+        liveOnGround: altFt <= 0,
+        liveSpeedKph: gs != null ? Math.round(gs * 1.852) : null,
+        liveSpeedMs: gs != null ? +(gs * 0.5144).toFixed(1) : null,
+        liveHeading: Number.isFinite(+a.track) ? +a.track : null,
+        liveVerticalRate: Number.isFinite(+a.vspeed) ? +(a.vspeed * 0.00508).toFixed(1) : null,
+        liveLastContact: Math.floor((ms(a.timestamp) || Date.now()) / 1000),
+        liveFeed: "Flightradar24",
+      };
+    }).then((v) => v || null);
+  }
+
+  // Real take-off / landing of the leg scheduled at sd.
+  function summary(flightNumber, sd) {
+    const fn = clean(flightNumber);
+    const iso = (t) => new Date(t).toISOString().slice(0, 19);
+    return shared(`sum:${fn}:${iso(sd).slice(0, 10)}`, (v) => (v?.landed ? 6 * 60 * MIN : v === undefined ? FAIL_TTL : 10 * MIN), async () => {
+      const rows = await get(`/flight-summary/light?flights=${fn}&flight_datetime_from=${iso(sd - 6 * 60 * MIN)}&flight_datetime_to=${iso(Math.min(Date.now(), sd + 18 * 60 * MIN))}`, 2);
+      if (rows === null) return undefined;
+      const near = rows.map((r) => ({ takeoff: ms(r.datetime_takeoff), landed: ms(r.datetime_landed) }))
+        .filter((r) => r.takeoff && r.takeoff > sd - 2 * 60 * MIN && r.takeoff < sd + 12 * 60 * MIN)
+        .sort((a, b) => Math.abs(a.takeoff - sd) - Math.abs(b.takeoff - sd));
+      return near[0] || null;
+    });
+  }
+
+  const strip = (body) => { const out = { ...body }; for (const k of LIVE_KEYS) delete out[k]; return out; };
+
+  // Gate times are what the schedule holds; FR24 gives runway times. Same allowances as the ADS-B tracker.
+  function applyTimes(out, s) {
+    const fmtU = (t) => new Date(t).toISOString().slice(0, 16).replace("T", " ") + "Z";
+    const fmtL = (t, local, utc) => { const base = ms(utc); return local && base ? shiftIsoStr(local, Math.round((t - base) / MIN)) : fmtU(t); };
+    if (s.takeoff && !(out.actualDepUtc || out.actualDep)) { out.actualDepUtc = fmtU(s.takeoff); out.actualDep = fmtL(s.takeoff, out.scheduledDep, out.scheduledDepUtc); }
+    if (s.landed && !(out.actualArrUtc || out.actualArr)) {
+      out.actualArrUtc = fmtU(s.landed); out.actualArr = fmtL(s.landed, out.scheduledArr, out.scheduledArrUtc);
+      const sa = ms(out.scheduledArrUtc);
+      if (sa) out.delayMinutes = Math.max(0, Math.round((s.landed + 6 * MIN - sa) / MIN));
+    }
+    if (s.landed) { out.status = "Arrived"; delete out._noActualTimes; delete out._arrivalInferred; }
+    else if (s.takeoff) out.status = "Active";
+    out._actualFrom = "Flightradar24";
+  }
+
+  // The /flight-info answer for a phone that asked for FR24: every other source's position removed, FR24's put in.
+  async function overlay(body) {
+    if (!body || body.found === false || !body.flightNumber) return body;
+    const out = strip(body);
+    out._fr24 = true;
+    const now = Date.now(), sd = ms(body.scheduledDepUtc), sa = Math.max(ms(body.scheduledArrUtc) || 0, ms(body.revisedArrUtc) || 0);
+    if (!sd || /cancel/i.test(body.status || "")) return out;
+    if (timesOn() && now > sd - 30 * MIN && now < sd + 30 * 60 * MIN && !(out.actualDepUtc && out.actualArrUtc)) {
+      const s = await summary(body.flightNumber, sd);
+      if (s) applyTimes(out, s);
+    }
+    const landed = out.status === "Arrived" && !!(out.actualArrUtc || out.actualArr);
+    if (!landed && now > sd - 60 * MIN && now < (sa || sd + 12 * 60 * MIN) + 3 * 60 * MIN) {
+      const fix = await live(body.flightNumber);
+      if (fix) {
+        const ageSec = Math.max(0, Math.floor(now / 1000) - fix.liveLastContact);
+        if (ageSec <= 15 * 60 && !fix.liveOnGround && fix.liveSpeedKph >= 60) Object.assign(out, fix, { liveAgeSec: ageSec });
+      }
+    }
+    return out;
+  }
+
+  const status = () => ({ live: liveOn(), times: timesOn(), creditsToday: day.credits, dailyCap: dailyCap(), ...stats });
+
+  return { liveOn, live, summary, overlay, strip, status };
+}
+
+module.exports = { create };

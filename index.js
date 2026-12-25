@@ -1453,6 +1453,10 @@ app.get("/live-position", async (req, res) => {
     let cs = String(req.query.callsign || "").toUpperCase().replace(/\s/g, "");
     let reg = String(req.query.reg || "").toUpperCase();
     let hex = String(req.query.hex || "").toLowerCase();
+    if (wantsFr24(req)) {
+      const fix = await fr24.live(fn);
+      return res.json(fix ? { found: true, ...fix, liveAgeSec: Math.max(0, Math.floor(Date.now() / 1000) - fix.liveLastContact), fetchedAt: Date.now() } : { found: false, reason: "no_fix" });
+    }
     const known = (fn && (flightCache[`v4-${fn}-${date}`] || flightCache[`v4-${fn}`]))?.data;
     if (known && known.found !== false) {
       if (!cs) cs = known.callSign || (known.airlineIcao ? known.airlineIcao + String(known.flightNumber || fn).replace(/\s/g, "").slice(2) : "");
@@ -1479,6 +1483,10 @@ function adbLegWindow(f) {
 // ADS-B tracker (adsbTracker.js): real take-off / landing times for flights no provider reports, laid over the answer only where times are missing
 const flightTracker = require("./adsbTracker").create({ axios, firestoreAdmin: { enabled: () => firestoreAdmin.enabled(), cacheGet: (k) => firestoreAdmin.cacheGet(k), cacheSet: (k, d) => firestoreAdmin.cacheSet(k, d) }, shiftIsoStr });   // lazy: firestoreAdmin is required further down
 flightTracker.start();
+// Flightradar24 (fr24.js): only for requests that ask with fr24=1, and only while FR24_LIVE=on
+const fr24 = require("./fr24").create({ axios, shiftIsoStr });
+const wantsFr24 = (req) => req.query.fr24 === "1" && fr24.liveOn();
+app.get("/fr24-status", (req, res) => res.json(fr24.status()));
 app.get("/flight-track", (req, res) => {   // debug: what the tracker has seen for a flight
   const fn = String(req.query.flightNumber || ""), date = String(req.query.date || "");
   res.json({ tracker: flightTracker.status(), watch: flightTracker.debug(fn, date) });
@@ -1490,6 +1498,8 @@ app.get("/flight-info", async (req, res) => {
     usage.flightInfoReq++;
     const sendJson = res.json.bind(res);
     res.json = (body) => { try { flightTracker.touch(body); } catch {} return sendJson(flightTracker.apply(body)); };
+    // an FR24 request gets FR24 positions only: no adsb.lol tracker, and the position stored in the cache is removed
+    if (wantsFr24(req)) res.json = (body) => { fr24.overlay(body).then(sendJson, () => sendJson(body?.flightNumber ? fr24.strip(body) : body)); return res; };
     { const who = String(req.headers["user-agent"] || "").includes("node") ? "server(push poller)" : (req.query.maxAge ? "alerts" : "app"); usage.byCaller[who] = (usage.byCaller[who] || 0) + 1; }
     if (!flightNumber) return res.status(400).json({ error: "Flight number required" });
 
