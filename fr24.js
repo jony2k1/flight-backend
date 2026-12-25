@@ -111,19 +111,19 @@ function create({ axios, shiftIsoStr, log = console.log }) {
   async function overlay(body) {
     if (!body || body.found === false || !body.flightNumber) return body;
     const out = strip(body);
-    out._fr24 = true;
+    // _fr24 (the app then keeps the answer off the phone's storage) is set only when the answer really carries FR24 data
     const now = Date.now(), sd = ms(body.scheduledDepUtc), sa = Math.max(ms(body.scheduledArrUtc) || 0, ms(body.revisedArrUtc) || 0);
     if (!sd || /cancel/i.test(body.status || "")) return out;
     if (timesOn() && now > sd - 30 * MIN && now < sd + 30 * 60 * MIN && !(out.actualDepUtc && out.actualArrUtc)) {
       const s = await summary(body.flightNumber, sd);
-      if (s) applyTimes(out, s);
+      if (s) { applyTimes(out, s); out._fr24 = true; }
     }
     const landed = out.status === "Arrived" && !!(out.actualArrUtc || out.actualArr);
     if (!landed && now > sd - 60 * MIN && now < (sa || sd + 12 * 60 * MIN) + 3 * 60 * MIN) {
       const fix = await live(body.flightNumber);
       if (fix) {
         const ageSec = Math.max(0, Math.floor(now / 1000) - fix.liveLastContact);
-        if (ageSec <= 15 * 60 && !fix.liveOnGround && fix.liveSpeedKph >= 60) Object.assign(out, fix, { liveAgeSec: ageSec });
+        if (ageSec <= 15 * 60 && !fix.liveOnGround && fix.liveSpeedKph >= 60) Object.assign(out, fix, { liveAgeSec: ageSec, _fr24: true });
       }
     }
     return out;
