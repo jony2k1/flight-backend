@@ -101,7 +101,7 @@ function create({ axios, shiftIsoStr, log = console.log }) {
     });
   }
 
-  // Where the aircraft has really been since take-off, thinned for the phone: [[lat, lng, unix s], …]
+  // Where the aircraft has really been since take-off, thinned for the phone: [[lat, lng, unix s, altitude ft, km/h], …]
   function track(flightNumber, sd) {
     const fn = clean(flightNumber);
     if (!fn || !liveOn() || !Number.isFinite(sd)) return Promise.resolve(null);
@@ -134,7 +134,7 @@ function create({ axios, shiftIsoStr, log = console.log }) {
       if (d >= step || (turned && d >= 2)) out.push(pts[i]);
     }
     out.push(pts[pts.length - 1]);
-    return out.map((p) => [+p.lat.toFixed(4), +p.lon.toFixed(4), Math.floor((ms(p.timestamp) || 0) / 1000)]);
+    return out.map((p) => [+p.lat.toFixed(4), +p.lon.toFixed(4), Math.floor((ms(p.timestamp) || 0) / 1000), Math.max(0, Math.round(Number(p.alt) || 0)), Math.round((Number(p.gspeed) || 0) * 1.852)]);
   }
 
   const strip = (body) => { const out = { ...body }; for (const k of LIVE_KEYS) delete out[k]; return out; };
