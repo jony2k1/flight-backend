@@ -6,9 +6,12 @@
 //  · FR24_TIMES lays their times over another provider's answer, which needs their written yes first
 // Credits: full position 8 per flight (it also carries where the aircraft is going and its ETA), summary 2, full flown track 40, an empty answer 1. Explorer allows 10 requests a minute.
 // To spend few credits one position is reused and the app estimates in between: a new one every FR24_CRUISE_MIN (15) minutes in
-// cruise, every 3 minutes while climbing, descending or near arrival.
+// cruise, every 3 minutes while climbing, descending or near arrival, every 45 s in the last 12 minutes (about 50 credits more per
+// flight that somebody watches landing; not once 70 % of the day's credits are gone).
+// Everybody (not only the test phone) gets it when FR24_PUBLIC=on: then each phone may follow FR24_USER_LIMIT (5) different flights a day,
+// the flown path is left out once half of the day's credits are gone, and above any limit the ordinary sources answer as before.
 const BASE = "https://fr24api.flightradar24.com/api";
-const BUSY_TTL = 3 * 60000, MISS_TTL = 3 * 60000, FAIL_TTL = 30000, PER_MINUTE = 8;
+const BUSY_TTL = 3 * 60000, FINAL_TTL = 45000, MISS_TTL = 3 * 60000, FAIL_TTL = 30000, PER_MINUTE = 8;
 const MIN = 60000;
 const ms = (s) => { const t = Date.parse(String(s || "").replace(" ", "T")); return Number.isFinite(t) ? t : null; };
 const LIVE_KEYS = ["liveIcao24", "liveCallSign", "liveLat", "liveLng", "liveAltFt", "liveAltMeters", "liveOnGround", "liveSpeedKph", "liveSpeedMs",
@@ -25,8 +28,30 @@ function create({ axios, shiftIsoStr, log = console.log }) {
   const dailyCap = () => Number(process.env.FR24_DAILY_CAP) || 1500;
   const cruiseMs = () => (Number(process.env.FR24_CRUISE_MIN) || 15) * 60000;
 
+  const publicOn = () => liveOn() && process.env.FR24_PUBLIC === "on";
+  const userLimit = () => Number(process.env.FR24_USER_LIMIT) || 5;
+  const users = { key: "", seen: new Map() };          // phone id -> flights asked for today
+  // May this request use FR24? No phone id = the test phone (dev mode), as it always was.
+  function allowed(user, flightNumber, path) {
+    if (!liveOn()) return false;
+    if (!user) return true;
+    if (!publicOn()) return false;
+    const today = new Date().toISOString().slice(0, 10), id = String(user).slice(0, 40), fn = clean(flightNumber);
+    if (users.key !== today) { users.key = today; users.seen.clear(); }
+    if (path && day.key === today && day.credits > dailyCap() / 2) return false;
+    const mine = users.seen.get(id) || new Set();
+    if (!mine.has(fn)) {
+      if (!fn || mine.size >= userLimit() || users.seen.size > 20000) { stats.overLimit = (stats.overLimit || 0) + 1; return false; }
+      mine.add(fn); users.seen.set(id, mine);
+    }
+    return true;
+  }
+
   // how long one position may be reused before FR24 is asked again
   function liveTtl(fix, arrMs) {
+    // the last ~12 minutes: the aircraft turns onto the runway, and 3 minutes in between showed it flying straight on
+    const eta = ms(fix.liveEta) || arrMs, left = eta ? eta - Date.now() : Infinity;
+    if (fix.liveAltFt < 12000 && left < 12 * 60000 && left > -10 * 60000 && day.credits < dailyCap() * 0.7) return FINAL_TTL;
     if (fix.liveAltFt < 28000 || Math.abs(fix.liveVerticalRate || 0) > 2.5) return BUSY_TTL;   // climbing / descending
     if (!arrMs) return cruiseMs();
     return Math.max(BUSY_TTL, Math.min(cruiseMs(), arrMs - Date.now() - 45 * 60000));          // the last 45 min count as descent
@@ -186,9 +211,9 @@ function create({ axios, shiftIsoStr, log = console.log }) {
     return out;
   }
 
-  const status = () => ({ live: liveOn(), times: timesOn(), creditsToday: day.credits, dailyCap: dailyCap(), ...stats });
+  const status = () => ({ live: liveOn(), times: timesOn(), public: publicOn(), userLimit: userLimit(), usersToday: users.seen.size, creditsToday: day.credits, dailyCap: dailyCap(), ...stats });
 
-  return { liveOn, live, summary, track, overlay, strip, status };
+  return { liveOn, allowed, live, summary, track, overlay, strip, status };
 }
 
 module.exports = { create };

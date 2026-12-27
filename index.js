@@ -1237,6 +1237,7 @@ function carryDelayToArrival(result) {
 
 function inferStatus(result) {
   if (!result) return result;
+  require("./saneArrival").saneArrival(result);
   carryDelayToArrival(result);
   let lower = (result.status || "").toLowerCase();
 
@@ -1487,11 +1488,11 @@ const flightTracker = require("./adsbTracker").create({ axios, firestoreAdmin: {
 flightTracker.start();
 // Flightradar24 (fr24.js): only for requests that ask with fr24=1, and only while FR24_LIVE=on
 const fr24 = require("./fr24").create({ axios, shiftIsoStr });
-const wantsFr24 = (req) => req.query.fr24 === "1" && fr24.liveOn();
+const wantsFr24 = (req, path) => req.query.fr24 === "1" && fr24.allowed(req.query.u, req.query.flightNumber, path);   // u = random phone id
 app.get("/fr24-status", (req, res) => res.json(fr24.status()));
 app.get("/fr24-track", async (req, res) => {   // the flown path since take-off; dep = scheduled departure in ms
   try {
-    const t = wantsFr24(req) ? await fr24.track(String(req.query.flightNumber || ""), Number(req.query.dep)) : null;
+    const t = wantsFr24(req, true) ? await fr24.track(String(req.query.flightNumber || ""), Number(req.query.dep)) : null;
     res.json(t ? { found: true, feed: "Flightradar24", ...t } : { found: false });
   } catch (e) { res.status(500).json({ found: false, error: e.message }); }
 });
