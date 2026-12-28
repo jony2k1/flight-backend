@@ -37,6 +37,8 @@ function create({ axios, shiftIsoStr, log = console.log }) {
     if (!user) return true;
     if (!publicOn()) return false;
     const today = new Date().toISOString().slice(0, 10), id = String(user).slice(0, 40), fn = clean(flightNumber);
+    // today's credits are used up: this phone goes back to the normal path (a free live position) instead of getting nothing
+    if (day.key === today && day.credits >= dailyCap()) return false;
     if (users.key !== today) { users.key = today; users.seen.clear(); }
     if (path && day.key === today && day.credits > dailyCap() / 2) return false;
     const mine = users.seen.get(id) || new Set();
