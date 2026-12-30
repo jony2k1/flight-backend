@@ -3094,7 +3094,7 @@ async function pwSnapshot(w) {
 }
 
 // the seed list: routes worth recording even before anyone watches them (history starts on day one). Override with PRICE_SEED_ROUTES.
-const PW_SEED = (process.env.PRICE_SEED_ROUTES || "JED-BOM,BOM-JED,DEL-JED,JED-DEL,LKO-JED,DXB-BOM,BOM-DXB,BOM-DEL,DEL-BOM,JFK-LHR,LHR-JFK,LAX-JFK,JFK-LAX,SYD-MEL,MEL-SYD,LAX-SYD,SYD-LAX,SIN-BKK,DXB-LHR,LHR-DXB,DEL-LHR,LHR-DEL,JFK-DEL,DEL-JFK,YYZ-DEL,DOH-LHR,JED-LHR,RUH-DXB,DXB-RUH,DMM-DXB")
+const PW_SEED = (process.env.PRICE_SEED_ROUTES || require("./priceSeedRoutes").join(","))
   .split(",").map((x) => x.trim().toUpperCase()).filter((x) => /^[A-Z]{3}-[A-Z]{3}$/.test(x));
 function pwMonths() {
   const d = new Date(); const out = [];
@@ -3110,7 +3110,7 @@ async function pwRunAll() {
     const targets = new Map();
     for (const w of await firestoreAdmin.listActiveWatchKeys()) targets.set(firestoreAdmin.histKey(w), w);
     for (const rt of PW_SEED) for (const m of pwMonths()) { const [f, t] = rt.split("-"); const w = { from: f, to: t, month: m, currency: "USD" }; targets.set(firestoreAdmin.histKey(w), w); }
-    const list = [...targets.values()].slice(0, 400);
+    const list = [...targets.values()].slice(0, 1500);   // 200 seed routes x 2 months, plus watched ones
     for (const w of list) {
       try { const r = await pwSnapshot(w); r.ok ? ok++ : empty++; } catch (e) { failed++; console.error("[price-snapshot]", w.from, w.to, w.month, e?.message); }
       await new Promise((r) => setTimeout(r, 350));   // be polite to the fares API
