@@ -11,6 +11,7 @@
 //   APNS_BUNDLE_ID (optional, default com.flownto.app)
 //   FCM_SERVICE_ACCOUNT  (Android) the Firebase service-account JSON (raw, or base64 of it)
 // Without keys the module still tracks watches but only logs what it would send.
+const { say, langOf } = require("./pushText");
 const fs = require("fs");
 const http2 = require("http2");
 const path = require("path");
@@ -179,7 +180,7 @@ function createPush(opts = {}) {
 
   // ── Registration ────────────────────────────────────────────────────────
   // Replace-set semantics per device: whatever the app sends is the full list.
-  function register(token, flights) {
+  function register(token, flights, lang) {
     if (!tokenKind(token)) return { error: "bad token" };
     const list = (Array.isArray(flights) ? flights : []).slice(0, 20).map((f) => ({
       fn: String(f?.flightNumber || "").replace(/\s/g, "").toUpperCase(), date: String(f?.date || ""),
@@ -189,7 +190,7 @@ function createPush(opts = {}) {
     for (const f of list) {
       const k = `${token}|${f.fn}|${f.date}`;
       const prev = watches.get(k);
-      watches.set(k, { token, fn: f.fn, date: f.date, snap: prev?.snap || null, sentBoarding: !!prev?.sentBoarding, nf: prev?.nf || 0, nextAt: prev?.nextAt || 0, lastSeen: now() });
+      watches.set(k, { token, fn: f.fn, date: f.date, snap: prev?.snap || null, sentBoarding: !!prev?.sentBoarding, nf: prev?.nf || 0, nextAt: prev?.nextAt || 0, lastSeen: now(), lang: langOf(lang) });
     }
     save();
     return { ok: true, watching: list.length };
@@ -201,6 +202,7 @@ function createPush(opts = {}) {
 
   // Pure: given previous snapshot + fresh data → { alerts:[{title,body}], snap }
   function diff(prev, d, wa) {
+    const L = wa.lang;
     const label = `${d.flightNumber || wa.fn}${d.from && d.to ? ` ${d.from}→${d.to}` : ""}`;
     const delay = Number(d.delayMinutes) || 0;
     const gate = d.fromGate || "", terminal = d.fromTerminal || "";
@@ -209,22 +211,22 @@ function createPush(opts = {}) {
     const alerts = [];
     if (!prev) return { alerts, snap }; // first observation: baseline only, never announce what already existed
     if (status.includes("cancel") && !prev.status.includes("cancel")) {
-      alerts.push({ title: "❌ Flight cancelled", body: `${label} has been cancelled.` });
+      alerts.push({ title: `❌ ${say(L, "cancelledT")}`, body: say(L, "cancelled", { label }) });
     } else {
       if (delay >= 10 && Math.abs(delay - prev.delay) >= 10) {
         const dep = hhmm(d.revisedDep);
         alerts.push({
-          title: prev.delay >= 10 ? "⚠️ Delay updated" : "⚠️ Flight delayed",
-          body: `${label} is now ${fmtMins(delay)} late${dep ? ` — departs ${dep}` : ""}.`,
+          title: `⚠️ ${say(L, prev.delay >= 10 ? "delayUpT" : "delayNewT")}`,
+          body: say(L, dep ? "lateDep" : "late", { label, time: fmtMins(delay), dep }),
         });
       } else if (delay < 10 && prev.delay >= 10) {
-        alerts.push({ title: "✅ Back on time", body: `${label} is back on schedule.` });
+        alerts.push({ title: `✅ ${say(L, "onTimeT")}`, body: say(L, "onTime", { label }) });
       }
       if (gate && gate !== prev.gate) {
-        const t = terminal ? ` (Terminal ${terminal})` : "";
+        const t = terminal ? say(L, "term", { terminal }) : "";
         alerts.push({
-          title: prev.gate ? "🚪 Gate changed" : "🚪 Gate posted",
-          body: prev.gate ? `${label}: gate ${prev.gate} → ${gate}${t}.` : `${label}: go to gate ${gate}${t}.`,
+          title: `🚪 ${say(L, prev.gate ? "gateChgT" : "gateNewT")}`,
+          body: say(L, prev.gate ? "gateChg" : "gateNew", { label, from: prev.gate, gate, term: t }),
         });
       }
     }
@@ -262,7 +264,7 @@ function createPush(opts = {}) {
     // Boarding — once, from the source's own status.
     const isBoarding = String(d.status || "").toLowerCase().includes("boarding");
     if (isBoarding && !w.sentBoarding && w.snap) {
-      alerts.push({ title: "🛫 Boarding now", body: `${d.flightNumber || w.fn}${d.fromGate ? ` — gate ${d.fromGate}` : ""}.` });
+      alerts.push({ title: `🛫 ${say(w.lang, "boardingT")}`, body: `${d.flightNumber || w.fn}${d.fromGate ? ` — ${say(w.lang, "gateShort", { gate: d.fromGate })}` : ""}${w.lang === "zh" ? "。" : "."}` });
       w.sentBoarding = true;
     }
     w.snap = snap;

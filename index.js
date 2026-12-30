@@ -680,12 +680,16 @@ app.post("/nylas-emails", async (req, res) => {
 
 // ── TRIP PLAN ─────────────────────────────────────────────────
 // Same request → same plan for 7 days, so a popular city answers at once instead of ~20 s of AI.
+// Apps with other languages send `lang`; the AI writes its sentences in it, the app keeps reading the same keys.
+const AI_LANG = { es: "Spanish", fr: "French", pt: "Brazilian Portuguese", zh: "Simplified Chinese", ar: "Arabic" };
+const inLang = (lang, keep = "") => (AI_LANG[lang] ? `\nWrite all human-readable text values in ${AI_LANG[lang]}. Keep every JSON key in English.${keep}` : "");
+
 const tripPlanCache = new Map();
 const TRIP_PLAN_TTL = 7 * 24 * 3600 * 1000;
 app.post("/trip-plan", async (req, res) => {
   try {
     const { destination, fromCity, duration, month, budget, tripType } = req.body;
-    const planKey = [destination, fromCity, duration, month, budget, tripType, req.body.passport].map((x) => String(x || "").trim().toLowerCase()).join("|");
+    const planKey = [destination, fromCity, duration, month, budget, tripType, req.body.passport, AI_LANG[req.body.lang] ? req.body.lang : ""].map((x) => String(x || "").trim().toLowerCase()).join("|");
     const hit = tripPlanCache.get(planKey);
     if (hit && Date.now() - hit.at < TRIP_PLAN_TTL) return res.json(hit.data);
     // Apps from 2.14 send the traveller's country; older ones don't, and keep the old Saudi/GCC wording.
@@ -694,7 +698,7 @@ app.post("/trip-plan", async (req, res) => {
     const prompt = `You are an expert travel planner. Destination: ${destination}, From: ${fromCity}, Duration: ${duration}, Month: ${month}, Budget: ${budget}, Trip type: ${tripType}. Return ONLY valid JSON no markdown: {"destination":"city","country":"country","tagline":"inspiring tagline","description":"2-3 human inspiring lines","weather":"weather in ${month}","visa":"visa info for ${visaFor}","currency":"local currency name and symbol only like AED, THB, GBP","language":"local language and 2 useful phrases","timezone":"UTC offset","bestTime":"is ${month} good and why","travelVibe":"Relax/Adventure/Luxury/City Life","estimatedBudget":{"flightLocal":"price range in local currency with symbol","hotelPerNight":"price per night in local currency with symbol","dailySpend":"daily spend in local currency with symbol","totalTrip":"total trip estimate in local currency with symbol"},"attractions":[{"name":"name","desc":"1 line","emoji":"emoji","type":"must-see"},{"name":"name","desc":"1 line","emoji":"emoji","type":"hidden-gem"},{"name":"name","desc":"1 line","emoji":"emoji","type":"food"},{"name":"name","desc":"1 line","emoji":"emoji","type":"activity"},{"name":"name","desc":"1 line","emoji":"emoji","type":"must-see"}],"nearbyDestinations":[{"city":"city","country":"country","emoji":"emoji","reason":"why visit"},{"city":"city","country":"country","emoji":"emoji","reason":"why"},{"city":"city","country":"country","emoji":"emoji","reason":"why"}],"hotelAreas":["area1","area2","area3"],"foodMustTry":["dish1","dish2","dish3"],"packingList":{"essential":["item1","item2","item3"],"clothing":["item1","item2","item3"],"documents":["item1","item2"]},"dayPlan":[{"day":1,"title":"Arrival","activities":["act1","act2","act3"]},{"day":2,"title":"Explore","activities":["act1","act2","act3"]},{"day":3,"title":"Hidden Gems","activities":["act1","act2","act3"]}],"tips":["tip1","tip2","tip3"],"moodTips":{"Relax":["destination specific relax tip1","tip2","tip3"],"Adventure":["destination specific adventure tip1","tip2","tip3"],"Budget":["destination specific budget tip1","tip2","tip3"],"Luxury":["destination specific luxury tip1","tip2","tip3"]}}`;
     const response = await axios.post(
       "https://api.anthropic.com/v1/messages",
-      { model: "claude-haiku-4-5-20251001", max_tokens: 4096, messages: [{ role: "user", content: prompt }] },
+      { model: "claude-haiku-4-5-20251001", max_tokens: 4096, messages: [{ role: "user", content: prompt + inLang(req.body.lang, ' Keep "destination", "country" and "currency" in English, and add a boolean "visaEasy" (true if visa-free, visa on arrival or e-visa).') }] },
       { headers: { "Content-Type": "application/json", "x-api-key": process.env.ANTHROPIC_KEY, "anthropic-version": "2023-06-01" }, timeout: 45000 }
     );
     const text = response.data.content[0].text;
@@ -739,7 +743,7 @@ Return ONLY valid JSON, no markdown:
 {"title":"THE GULF NOMAD","subtitle":"Short-Haul Royalty","poem":["Line 1 poetic max 8 words","Line 2 poetic max 8 words","Line 3 poetic max 8 words","Line 4 poetic max 8 words"],"traits":[{"emoji":"🕐","label":"Thursday Night Flyer","detail":"34% of flights"},{"emoji":"🛫","label":"Short Haul Addict","detail":"avg 892 km"},{"emoji":"🔁","label":"Route Loyalist","detail":"RUH↔BOM x 12"},{"emoji":"✈️","label":"Saudia Faithful","detail":"81 flights 38%"},{"emoji":"🌍","label":"Gulf Resident","detail":"68% GCC routes"}],"dnaScores":{"Loyalty":78,"Adventure":42,"Distance":18,"Frequency":91,"Explorer":35},"funFact":"One surprising funny insight in 1 sentence"}`;
     const response = await axios.post(
       "https://api.anthropic.com/v1/messages",
-      { model: "claude-haiku-4-5-20251001", max_tokens: 1000, messages: [{ role: "user", content: prompt }] },
+      { model: "claude-haiku-4-5-20251001", max_tokens: 1000, messages: [{ role: "user", content: prompt + inLang(req.body.lang) }] },
       { headers: { "Content-Type": "application/json", "x-api-key": process.env.ANTHROPIC_KEY, "anthropic-version": "2023-06-01" } }
     );
     const text = response.data.content[0].text;
@@ -1547,7 +1551,10 @@ app.get("/flight-info", async (req, res) => {
       // Alerts still pass their own short maxAge near departure.
       const depStr = String(cached.scheduledDepUtc || "").replace(" ", "T");
       const hoursOut = depStr ? (Date.parse(depStr) - Date.now()) / 3600000 : NaN;
-      const defaultAge = Number.isFinite(hoursOut) && hoursOut > 12 ? 21600 : 3600;
+      // From an hour before the planned departure until somebody has seen the take-off (3 h at most) a delay moves again and again: an answer
+      // up to an hour old told people "07:55" for a flight that left at 08:30 (EK1, 28 Dec). 10 min then.
+      const tookOff = cached.actualDepUtc || cached.actualDep || /arriv|cancel|divert/i.test(cached.status || "");
+      const defaultAge = Number.isFinite(hoursOut) && hoursOut > 12 ? 21600 : hoursOut < 1 && hoursOut > -3 && !tookOff ? 600 : 3600;
       const maxAgeMs = Math.min(21600, Math.max(60, Number(req.query.maxAge) || defaultAge)) * 1000;
       const fresh = (Date.now() - flightCache[cacheKey].ts) < maxAgeMs;
       // Once a flight is confirmed Arrived, keep serving it forever instead of
@@ -2996,7 +3003,7 @@ const push = createPush({
     (await axios.get(`http://127.0.0.1:${PORT}/flight-info`, { params: { flightNumber: fn, date, maxAge }, timeout: 60000 })).data,
 });
 app.post("/watch", (req, res) => {
-  const r = push.register(req.body?.token, req.body?.flights);
+  const r = push.register(req.body?.token, req.body?.flights, req.body?.lang);
   res.status(r.error ? 400 : 200).json(r);
 });
 
